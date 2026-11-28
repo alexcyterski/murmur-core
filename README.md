@@ -32,6 +32,12 @@ Run `docker compose down -v` afterwards to clear the demo data.
 
 - **Live dashboard**: readings arrive over a WebSocket. Each node card has a sparkline, dew point and Wi-Fi signal.
 - **History**: charts from 1 hour to 90 days, min/avg/max stats, and CSV export.
+- **Compare**: overlay any nodes on one chart (temperature, humidity, dew point or pressure), with a min/avg/max table. The selection is in the URL, so views can be bookmarked.
+- **Climate insights**:
+  - Pressure trend over 3 hours, with a rough weather hint.
+  - Damp risk: hours above 70 %RH in the last day.
+  - Ventilation advice: whether opening a window would dry a room. This needs a node marked *Outdoor*. Outdoor nodes are left out of the dashboard's humidity and spread, and get their own Outside reading.
+  - Per-node daily highs and lows, records, and a calendar heatmap.
 - **Node control**:
   - Changes made on the dashboard are pushed to the node over MQTT: report interval, status LED, name and battery mode.
   - You can also ask a node to *identify* itself (blink its LED), read now, or reboot.

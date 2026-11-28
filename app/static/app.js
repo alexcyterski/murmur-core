@@ -18,6 +18,7 @@ const state = {
   meta: {},
   wsOk: false,
   spark: new Map(), // id -> { points, since, until, at, range }
+  insights: null,   // last /api/insights response
   page: { name: null },
 };
 
@@ -39,7 +40,17 @@ const ICON = {
   power: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M6.3 7.3a8 8 0 1 0 11.4 0"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>',
+  wind: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h11a3 3 0 1 0-3-3"/><path d="M3 12h16a3 3 0 1 1-3 3"/><path d="M3 16h7"/></svg>',
+  drop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5s6 6.4 6 11a6 6 0 0 1-12 0c0-4.6 6-11 6-11Z"/></svg>',
+  rise: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17 17 5"/><path d="M8 5h9v9"/></svg>',
+  fall: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7l12 12"/><path d="M17 10v9H8"/></svg>',
+  steady: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15"/><path d="m14 7 5 5-5 5"/></svg>',
+  closed: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="1.5"/><path d="M12 3v18M5 12h14"/></svg>',
 };
+
+// Categorical series colours (CSS vars, stepped per theme in app.css). Colour
+// follows the node: each selected node keeps its slot until it is deselected.
+const SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
 
 // ---------------------------------------------------------------------------
 // Units & formatting
@@ -68,6 +79,17 @@ function dewPoint(t, h) {
   const g = Math.log(h / 100) + (a * t) / (b + t);
   return (b * g) / (a - g);
 }
+
+/** Water vapour density in g/m³ - comparable between rooms at different temperatures. */
+function absHumidity(t, h) {
+  if (t == null || h == null) return null;
+  return (6.112 * Math.exp((17.67 * t) / (t + 243.5)) * h * 2.1674) / (273.15 + t);
+}
+
+const isoDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const parseDate = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const dayLabel = (s, opts = { month: 'short', day: 'numeric' }) => parseDate(s).toLocaleDateString([], opts);
+const timeZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; } };
 
 function ago(ts) {
   if (!ts) return 'never';
@@ -123,6 +145,57 @@ function alertsFor(n) {
   if (l.h != null && a.h_min != null && l.h < a.h_min) out.push({ dir: 'down', text: `RH below ${num(a.h_min, 0)}%` });
   return out;
 }
+
+// ---------------------------------------------------------------------------
+// Climate insights (numbers come from /api/insights; wording lives here so units apply)
+// ---------------------------------------------------------------------------
+const TREND = {
+  rising_fast: { icon: 'rise', label: 'Rising fast', hint: 'Clearing, possibly windy' },
+  rising: { icon: 'rise', label: 'Rising', hint: 'Settled weather ahead' },
+  steady: { icon: 'steady', label: 'Steady', hint: 'No change expected' },
+  falling: { icon: 'fall', label: 'Falling', hint: 'Weather may turn' },
+  falling_fast: { icon: 'fall', label: 'Falling fast', hint: 'Unsettled weather likely' },
+};
+const DAMP = { ok: 'Low', elevated: 'Elevated', high: 'High' };
+const nodeHref = (id) => `#/node/${encodeURIComponent(id)}`;
+const pDeltaText = (d) => `${d > 0 ? '+' : ''}${num(U.pDelta(d), U.pDigits())} ${U.pUnit()}`;
+
+/** The node whose pressure trend stands for the local weather: outdoor first, then any. */
+function pressureRef(ins) {
+  const withTrend = [...state.nodes.values()]
+    .filter((n) => ins.nodes[n.id]?.pressure?.trend)
+    .sort((a, b) => (b.outdoor - a.outdoor) || byDisplayName(a, b));
+  return withTrend[0] ? { node: withTrend[0], pressure: ins.nodes[withTrend[0].id].pressure } : null;
+}
+
+/** Only what is worth acting on right now, most urgent first. */
+function insightChips(ins) {
+  const out = [];
+  for (const n of state.nodes.values()) {
+    const i = ins.nodes[n.id];
+    if (!i || !n.online) continue;
+    if (i.damp && i.damp.level !== 'ok') {
+      out.push({ rank: i.damp.level === 'high' ? 0 : 1, cls: i.damp.level === 'high' ? 'crit' : 'warn', icon: 'drop', id: n.id,
+        text: `${displayName(n)} · ${DAMP[i.damp.level]} damp risk, ${num(i.damp.hours)} h above ${i.damp.threshold}% in 24 h` });
+    }
+    if (i.vent?.action === 'open') {
+      out.push({ rank: 2, cls: 'info', icon: 'wind', id: n.id,
+        text: `${displayName(n)} · Open a window: humidity would drop to ~${num(i.vent.rh_after, 0)}%${i.vent.brief ? ', 5–10 min is enough' : ''}` });
+    } else if (i.vent?.action === 'closed') {
+      out.push({ rank: 2, cls: '', icon: 'closed', id: n.id, text: `${displayName(n)} · Keep windows closed: it's damper outside` });
+    }
+  }
+  const ref = pressureRef(ins);
+  if (ref && ref.pressure.trend !== 'steady') {
+    const tr = TREND[ref.pressure.trend];
+    out.push({ rank: 3, cls: '', icon: tr.icon, id: ref.node.id, text: `Pressure ${tr.label.toLowerCase()} · ${tr.hint}` });
+  }
+  return out.sort((a, b) => a.rank - b.rank);
+}
+
+// Nodes are known by where they are; the node's own name is the fallback.
+const displayName = (n) => n.location || n.name;
+const byDisplayName = (a, b) => displayName(a).localeCompare(displayName(b));
 
 const sensorLabel = (s) => (s ? s.toUpperCase().replace('+', ' + ') : 'Unknown sensor');
 
@@ -215,17 +288,25 @@ function handle(msg) {
       renderLink();
       if (page.name === 'dash') renderDash();
       else if (page.name === 'node') updateNodeLive();
+      else if (page.name === 'compare') renderCompareChips();
+      else if (page.name === 'compare-empty' && state.nodes.size) route();
       break;
     case 'reading':
     case 'node': {
-      const isNew = !state.nodes.has(msg.node.id);
+      const prev = state.nodes.get(msg.node.id);
       state.nodes.set(msg.node.id, msg.node);
       if (page.name === 'dash') {
-        if (isNew) renderDash();
+        if (!prev) renderDash();
         else updateCard(msg.node);
+        if (prev && (prev.outdoor !== msg.node.outdoor || prev.online !== msg.node.online)) loadInsights();
       } else if (page.name === 'node' && page.id === msg.node.id) {
         updateNodeLive();
         if (msg.type === 'reading') pushLivePoint(msg.node);
+      } else if (page.name === 'compare') {
+        if (!prev || displayName(prev) !== displayName(msg.node) || prev.outdoor !== msg.node.outdoor) renderCompareChips();
+        renderCompareTable();
+      } else if (page.name === 'compare-empty') {
+        route(); // first node arrived
       }
       break;
     }
@@ -234,13 +315,15 @@ function handle(msg) {
       state.spark.delete(msg.id);
       if (page.name === 'dash') renderDash();
       else if (page.name === 'node' && page.id === msg.id) location.hash = '#/';
+      else if (page.name === 'compare') toggleCompare(msg.id, false);
       break;
     case 'settings':
       state.settings = msg.settings;
       applyTheme();
       if (page.name === 'dash') renderDash();
       else if (page.name === 'settings') renderSettings();
-      else if (page.name === 'node') { updateNodeLive(); drawChart(); }
+      else if (page.name === 'node') { updateNodeLive(); drawChart(); renderClimate(); renderDaily(); }
+      else if (page.name === 'compare') { drawCompare(); }
       break;
     case 'meta':
       state.meta = { ...state.meta, ...msg.meta };
@@ -260,8 +343,9 @@ function route() {
   const h = location.hash.slice(1) || '/';
   if (h.startsWith('/node/')) renderNode(decodeURIComponent(h.slice(6)));
   else if (h === '/settings') renderSettings();
+  else if (h === '/compare' || h.startsWith('/compare?')) renderCompare(new URLSearchParams(h.split('?')[1] || ''));
   else renderDash();
-  const nav = state.page.name === 'settings' ? 'settings' : 'dash';
+  const nav = state.page.name === 'settings' ? 'settings' : state.page.name?.startsWith('compare') ? 'compare' : 'dash';
   $$('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === nav));
 }
 
@@ -279,23 +363,48 @@ function sortedNodes() {
 }
 
 function heroHtml(nodes) {
-  const live = nodes.filter((n) => n.online && n.last.t != null);
+  const avg = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const reporting = nodes.filter((n) => n.online && n.last.t != null);
+  // humidity and spread describe the house, so outdoor nodes are left out
+  const live = reporting.filter((n) => !n.outdoor);
+  const outside = reporting.filter((n) => n.outdoor);
   const temps = live.map((n) => n.last.t);
   const hums = live.map((n) => n.last.h).filter((v) => v != null);
-  const avg = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
   const hAvg = avg(hums);
+  const tOut = avg(outside.map((n) => n.last.t));
   const lo = temps.length ? Math.min(...temps) : null, hi = temps.length ? Math.max(...temps) : null;
   return `
     <div>
       <div class="eyebrow">${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</div>
       <div class="big">${greeting()}</div>
-      <div class="caption">${!nodes.length ? 'No nodes yet' : live.length === nodes.length ? `All ${nodes.length} node${nodes.length === 1 ? ' is' : 's are'} reporting` : `${live.length} of ${nodes.length} nodes reporting`}</div>
+      <div class="caption">${!nodes.length ? 'No nodes yet' : reporting.length === nodes.length ? `All ${nodes.length} node${nodes.length === 1 ? ' is' : 's are'} reporting` : `${reporting.length} of ${nodes.length} nodes reporting`}</div>
     </div>
     <div class="summary">
       <div><div class="k">Healthy</div><div class="v">${nodes.filter((n) => n.online).length}<small>/ ${nodes.length}</small></div></div>
       <div><div class="k">Humidity</div><div class="v">${num(hAvg, 0)}<small>%</small></div></div>
       <div><div class="k">Spread</div><div class="v">${lo == null ? '—' : `${num(U.t(lo))}–${num(U.t(hi))}`}<small>°</small></div></div>
+      ${nodes.some((n) => n.outdoor) ? `<div><div class="k">Outside</div><div class="v">${num(U.t(tOut))}<small>°</small></div></div>` : ''}
     </div>`;
+}
+
+async function loadInsights() {
+  const page = state.page;
+  try {
+    state.insights = await api('/api/insights');
+    if (state.page !== page) return;
+    if (page.name === 'dash') renderInsightStrip();
+    else if (page.name === 'node') renderClimate();
+  } catch { /* keep showing the last result */ }
+}
+
+function renderInsightStrip() {
+  const el = $('#insights');
+  const ins = state.insights;
+  if (!el || !ins) return;
+  const chips = insightChips(ins);
+  el.innerHTML = chips.map((c) =>
+    `<a class="chip ${c.cls}" href="${nodeHref(c.id)}">${ICON[c.icon]}${esc(c.text)}</a>`).join('');
+  el.classList.toggle('hidden', !chips.length);
 }
 
 function cardHtml(n) {
@@ -308,8 +417,8 @@ function cardHtml(n) {
   <a class="card node-card ${n.online ? '' : 'stale'} ${alerts.length ? 'alert' : ''}" href="#/node/${encodeURIComponent(n.id)}" data-id="${esc(n.id)}">
     <div class="top">
       <div>
-        <div class="name">${esc(n.location || n.name)}</div>
-        <div class="loc">${esc(n.location ? n.name : n.id)}</div>
+        <div class="name">${esc(displayName(n))}</div>
+        <div class="loc">${n.outdoor ? '<span class="tag">Outdoor</span>' : ''}${esc(n.location ? n.name : n.id)}</div>
       </div>
       ${alerts.length
         ? `<span class="chip warn">${ICON.alert}${esc(alerts[0].text)}</span>`
@@ -347,6 +456,9 @@ function emptyHtml() {
 }
 
 function renderDash() {
+  // also called in place (new node, settings, reconnect), so stop the last render's timers
+  clearInterval(state.page.timer);
+  clearInterval(state.page.reload);
   state.page = { name: 'dash' };
   const view = $('#view');
   const nodes = sortedNodes();
@@ -356,6 +468,7 @@ function renderDash() {
   }
   view.innerHTML = `
     <section class="dash-hero" id="dash-hero">${heroHtml(nodes)}</section>
+    <div class="insights hidden" id="insights" aria-label="Climate insights"></div>
     <div class="section-title"><h2>Nodes</h2><span class="mono faint">${nodes.length} REGISTERED · TREND ${S().spark_range.toUpperCase()}</span></div>
     <div class="grid" id="grid">${nodes.map(cardHtml).join('')}</div>
     <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -363,11 +476,14 @@ function renderDash() {
         <stop offset="0" style="stop-color:var(--accent);stop-opacity:.28"/>
         <stop offset="1" style="stop-color:var(--accent);stop-opacity:0"/>
       </linearGradient></defs></svg>`;
+  renderInsightStrip();
   loadSparks();
+  loadInsights();
   state.page.timer = setInterval(() => {
     $$('[data-seen]').forEach((el) => { if (el.dataset.seen && el.textContent !== 'Offline') el.textContent = ago(+el.dataset.seen); });
     loadSparks();
   }, 5000);
+  state.page.reload = setInterval(loadInsights, 60000);
 }
 
 function updateCard(n) {
@@ -471,6 +587,24 @@ function nodeHtml(n) {
     <div class="stats" id="stats"></div>
   </section>
 
+  <section class="card card-pad" style="margin-top:14px">
+    <h3>Climate</h3>
+    <div class="ins-grid" id="climate"></div>
+  </section>
+
+  <section class="card card-pad" style="margin-top:14px">
+    <div class="card-head">
+      <h3>By day</h3>
+      <div class="seg" id="day-seg">
+        <button data-dm="t" class="on">Temperature</button>
+        <button data-dm="h">Humidity</button>
+      </div>
+    </div>
+    <div class="records" id="records"></div>
+    <div class="heat-box"><div class="heat-wrap" id="heat"></div><div class="tip" id="heat-tip"></div></div>
+    <div class="heat-foot" id="heat-foot"></div>
+  </section>
+
   <div class="two-col">
     <section class="card card-pad">
       <h3>Device</h3>
@@ -502,6 +636,10 @@ function nodeHtml(n) {
         <div class="form-grid">
           <div class="field"><label for="f-name">Name</label><input class="input" id="f-name" name="name" maxlength="48" required></div>
           <div class="field"><label for="f-loc">Location</label><input class="input" id="f-loc" name="location" maxlength="48" placeholder="e.g. Upstairs"></div>
+        </div>
+        <div class="row" style="margin-top:16px">
+          <div><div class="label">Outdoor sensor</div><div class="hint">Left out of the dashboard's humidity and spread, and used as the outside reference for ventilation advice</div></div>
+          <label class="switch"><input type="checkbox" name="outdoor" aria-label="Outdoor sensor"><span></span></label>
         </div>
         <div class="form-sub">Calibration offset</div>
         <div class="form-grid three">
@@ -550,7 +688,7 @@ function renderNode(id) {
     view.innerHTML = `<a class="back" href="#/">${ICON.back}All nodes</a><section class="card empty"><h2>Node not found</h2><p>It may have been forgotten.</p></section>`;
     return;
   }
-  state.page = { name: 'node', id, metric: 't', range: store.get('murmur.range', '24h'), hist: null };
+  state.page = { name: 'node', id, metric: 't', range: store.get('murmur.range', '24h'), hist: null, daily: null, dayMetric: 't' };
   if (!RANGES.includes(state.page.range)) state.page.range = '24h';
   view.innerHTML = nodeHtml(n);
   fillConfigForm(n);
@@ -562,12 +700,187 @@ function renderNode(id) {
     fmtTipTime: tipTime,
   });
   loadHistory();
+  renderClimate();
+  loadInsights();
+  loadDaily();
   state.page.timer = setInterval(() => {
     const el = $('#n-seen');
     const cur = state.nodes.get(id);
     if (el && cur) el.textContent = ago(cur.last_seen);
   }, 5000);
-  state.page.reload = setInterval(loadHistory, 300000);
+  state.page.reload = setInterval(() => { loadHistory(); loadInsights(); }, 300000);
+}
+
+// -- climate card -------------------------------------------------------------
+function renderClimate() {
+  const el = $('#climate');
+  const n = state.nodes.get(state.page.id);
+  if (!el || !n) return;
+  const ins = state.insights;
+  const i = ins?.nodes[n.id];
+  const tile = (k, v, d, { icon = null, cls = '' } = {}) =>
+    `<div class="ins ${cls}"><div class="k">${k}</div><div class="v">${icon ? ICON[icon] : ''}<span>${v}</span></div><div class="d">${d}</div></div>`;
+  if (!ins) {
+    el.innerHTML = ['Pressure trend', 'Damp risk', 'Ventilation'].map((k) => tile(k, '—', 'Loading…')).join('');
+    return;
+  }
+
+  let pressure;
+  const p = i?.pressure;
+  if (!p) pressure = tile('Pressure trend', '—', n.last.p == null ? `Not measured by ${esc(sensorLabel(n.sensor))}` : 'No recent pressure readings');
+  else if (!p.trend) pressure = tile('Pressure trend', 'Gathering', 'Needs 3 hours of history');
+  else {
+    const tr = TREND[p.trend];
+    pressure = tile('Pressure trend', tr.label, `${pDeltaText(p.delta_3h)} in 3 h · ${tr.hint}`, { icon: tr.icon });
+  }
+
+  let damp;
+  const dm = i?.damp;
+  if (n.outdoor) damp = tile('Damp risk', '—', 'Not tracked for outdoor nodes');
+  else if (!dm) damp = tile('Damp risk', '—', 'No humidity readings in the last 24 h');
+  else {
+    const span = dm.covered >= 23.5 ? 'the last 24 h' : `${num(dm.covered)} h of data`;
+    damp = tile('Damp risk', DAMP[dm.level], `${num(dm.hours)} h above ${dm.threshold}% RH in ${span}`,
+      { icon: 'drop', cls: { ok: '', elevated: 'warn', high: 'crit' }[dm.level] });
+  }
+
+  let vent;
+  const v = i?.vent;
+  const ah = (x) => `${num(x)} g/m³`;
+  if (n.outdoor) {
+    vent = tile('Ventilation', 'Reference', `Indoor nodes are compared against this one · ${ah(absHumidity(n.last.t, n.last.h))}`, { icon: 'wind' });
+  } else if (!ins.outdoor) {
+    vent = tile('Ventilation', '—', 'Mark a node as outdoor in its configuration to get advice');
+  } else if (!v) {
+    vent = tile('Ventilation', '—', 'Needs a current temperature and humidity reading');
+  } else if (v.action === 'open') {
+    vent = tile('Ventilation', 'Open a window',
+      `Outside air would be ~${num(v.rh_after, 0)}% RH at room temperature${v.brief ? ' · It’s much colder out, so 5–10 min is enough' : ''}`, { icon: 'wind' });
+  } else if (v.action === 'closed') {
+    vent = tile('Ventilation', 'Keep closed', `Outside air holds more moisture: ${ah(v.ah_out)} vs ${ah(v.ah_in)} inside`, { icon: 'closed' });
+  } else {
+    vent = tile('Ventilation', 'No need', `Inside ${ah(v.ah_in)}, outside ${ah(v.ah_out)} · ~${num(v.rh_after, 0)}% RH if let in`);
+  }
+  el.innerHTML = pressure + damp + vent;
+}
+
+// -- daily records & heatmap ----------------------------------------------------
+async function loadDaily() {
+  const page = state.page;
+  const tz = timeZone();
+  try {
+    const d = await api(`/api/nodes/${encodeURIComponent(page.id)}/daily?days=371${tz ? `&tz=${encodeURIComponent(tz)}` : ''}`);
+    if (state.page !== page) return;
+    page.daily = d;
+    renderDaily();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+const HEAT = { minCell: 10, maxCell: 18, gap: 3, left: 30, top: 18, bins: 5 };
+
+function renderDaily() {
+  const page = state.page;
+  const d = page.daily;
+  const wrap = $('#heat');
+  if (!d || !wrap) return;
+  const m = page.dayMetric;
+  const col = m === 't' ? { lo: 1, avg: 2, hi: 3 } : { lo: 4, avg: 5, hi: 6 };
+  const conv = m === 't' ? U.t : (x) => x;
+  const unit = m === 't' ? '°' : '%';
+  const digits = m === 't' ? 1 : 0;
+  const fmt = (x) => `${num(conv(x), digits)}<small>${unit}</small>`;
+  const rows = d.days.filter((r) => r[col.avg] != null);
+  const byDate = new Map(rows.map((r) => [r[0], r]));
+
+  // records
+  const yest = parseDate(d.today); yest.setDate(yest.getDate() - 1);
+  const dayCell = (label, r) => `<div><div class="k">${label}</div>${r
+    ? `<div class="v">${fmt(r[col.hi])}<span class="lo"> / ${num(conv(r[col.lo]), digits)}${unit}</span></div><div class="d">High / low</div>`
+    : '<div class="v">—</div><div class="d">No readings</div>'}</div>`;
+  let rHi = null, rLo = null;
+  for (const r of rows) {
+    if (r[col.hi] != null && (!rHi || r[col.hi] > rHi[col.hi])) rHi = r;
+    if (r[col.lo] != null && (!rLo || r[col.lo] < rLo[col.lo])) rLo = r;
+  }
+  const yearOpt = (s) => (s.slice(0, 4) === d.today.slice(0, 4) ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
+  const recCell = (label, r, i) => `<div><div class="k">${label}</div>${r
+    ? `<div class="v">${fmt(r[i])}</div><div class="d">${dayLabel(r[0], yearOpt(r[0]))}</div>`
+    : '<div class="v">—</div><div class="d">&nbsp;</div>'}</div>`;
+  $('#records').innerHTML = dayCell('Today', byDate.get(d.today)) + dayCell('Yesterday', byDate.get(isoDate(yest)))
+    + recCell('Record high', rHi, col.hi) + recCell('Record low', rLo, col.lo);
+
+  // heatmap: one column per week (Monday first), one cell per day, coloured by the daily average
+  const end = parseDate(d.today);
+  const yearAgo = new Date(end); yearAgo.setDate(yearAgo.getDate() - 7 * 52);
+  const quarter = new Date(end); quarter.setDate(quarter.getDate() - 7 * 12);
+  let start = rows.length ? parseDate(rows[0][0]) : end;
+  if (start < yearAgo) start = yearAgo;
+  if (start > quarter) start = quarter;
+  start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+
+  const vals = [];
+  const cells = [];
+  for (const day = new Date(start); day <= end; day.setDate(day.getDate() + 1)) {
+    const key = isoDate(day);
+    const r = byDate.get(key);
+    if (r) vals.push(r[col.avg]);
+    cells.push({ key, r, dow: (day.getDay() + 6) % 7, date: new Date(day) });
+  }
+  const lo = vals.length ? Math.min(...vals) : 0, hi = vals.length ? Math.max(...vals) : 1;
+  const bin = (x) => (hi - lo < 1e-6 ? HEAT.bins - 1 : Math.min(HEAT.bins - 1, Math.floor(((x - lo) / (hi - lo)) * HEAT.bins)));
+  // cells grow to fill the card, within limits; narrow screens scroll sideways instead
+  const weeks = Math.ceil(cells.length / 7);
+  const cell = Math.max(HEAT.minCell, Math.min(HEAT.maxCell, Math.floor((wrap.clientWidth - HEAT.left) / weeks) - HEAT.gap));
+  const step = cell + HEAT.gap;
+  let week = 0, lastLabel = -9;
+  const rects = [], months = [];
+  cells.forEach((c, i) => {
+    if (i && c.dow === 0) week++;
+    const x = HEAT.left + week * step, y = HEAT.top + c.dow * step;
+    if (c.date.getDate() === 1 && week - lastLabel >= 3) {
+      months.push(`<text class="ml" x="${HEAT.left + week * step}" y="11">${c.date.toLocaleDateString([], { month: 'short' })}</text>`);
+      lastLabel = week;
+    }
+    const cls = c.r ? `c${bin(c.r[col.avg])}` : 'none';
+    rects.push(`<rect class="${cls}${c.key === d.today ? ' today' : ''}" x="${x}" y="${y}" width="${cell}" height="${cell}" rx="2.5" data-d="${c.key}"/>`);
+  });
+  const days = [0, 2, 4].map((dow) => {
+    const ref = new Date(2024, 0, 1 + dow); // 1 Jan 2024 was a Monday
+    return `<text class="wl" x="0" y="${HEAT.top + dow * step + cell / 2 + 3}">${ref.toLocaleDateString([], { weekday: 'short' })}</text>`;
+  });
+  const w = HEAT.left + (week + 1) * step, h = HEAT.top + 7 * step;
+  wrap.innerHTML = `<svg class="heat" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img"
+      aria-label="Daily average ${m === 't' ? 'temperature' : 'humidity'} by day">${months.join('')}${days.join('')}${rects.join('')}</svg>`;
+  wrap.scrollLeft = wrap.scrollWidth;
+
+  const binLabel = (i) => num(conv(lo + ((hi - lo) * i) / HEAT.bins), digits);
+  $('#heat-foot').innerHTML = vals.length
+    ? `<span>Daily average${rows.length ? ` · since ${dayLabel(rows[0][0], yearOpt(rows[0][0]))}` : ''}</span>
+       <span class="heat-scale">${binLabel(0)}${unit}${Array.from({ length: HEAT.bins }, (_, i) => `<i class="c${i}"></i>`).join('')}${binLabel(HEAT.bins)}${unit}</span>`
+    : '<span>No readings yet</span>';
+
+  // the tooltip sits outside the scrolling wrapper so it is never clipped
+  const tip = $('#heat-tip');
+  const box = wrap.parentElement;
+  const svg = $('svg', wrap);
+  svg.addEventListener('pointermove', (e) => {
+    const rect = e.target.closest('rect[data-d]');
+    if (!rect) { tip.classList.remove('show'); return; }
+    const r = byDate.get(rect.dataset.d);
+    const when = dayLabel(rect.dataset.d, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    tip.innerHTML = r
+      ? `<div class="tv">${fmt(r[col.avg])}</div><div class="tt">${when}</div><div class="tt">${num(conv(r[col.lo]), digits)}–${num(conv(r[col.hi]), digits)}${unit} range</div>`
+      : `<div class="tt">${when}</div><div class="tt">No readings</div>`;
+    const br = box.getBoundingClientRect(), cr = rect.getBoundingClientRect();
+    let left = cr.right - br.left + 8;
+    if (left + tip.offsetWidth > br.width) left = cr.left - br.left - tip.offsetWidth - 8;
+    const top = cr.top - br.top + cr.height / 2 - tip.offsetHeight / 2;
+    tip.style.transform = `translate(${left}px, ${top}px)`;
+    tip.classList.add('show');
+  });
+  svg.addEventListener('pointerleave', () => tip.classList.remove('show'));
 }
 
 function updateNodeLive() {
@@ -581,6 +894,7 @@ function updateNodeLive() {
   $('#n-name').textContent = n.location || n.name;
   $('#n-sub').innerHTML = `
     <i class="dot ${n.online ? 'on' : 'off'}"></i><span>${n.sleeping ? 'Sleeping' : n.online ? 'Online' : 'Offline'}</span>
+    ${n.outdoor ? '<span class="sep">·</span><span>Outdoor</span>' : ''}
     <span class="sep">·</span><span>Updated <span id="n-seen">${ago(n.last_seen)}</span></span>
     ${n.error ? `<span class="chip crit">${ICON.alert}Sensor: ${esc(n.error)}</span>` : ''}
     ${alertsFor(n).map((a) => `<span class="chip warn">${ICON[a.dir]}${esc(a.text)}</span>`).join('')}`;
@@ -678,6 +992,7 @@ function fillConfigForm(n) {
   const f = $('#cfg');
   f.name.value = n.name;
   f.location.value = n.location;
+  f.outdoor.checked = n.outdoor;
   f.t_off.value = round(U.tDelta(n.offsets.t), 2);
   f.h_off.value = round(n.offsets.h, 2);
   f.p_off.value = round(U.pDelta(n.offsets.p), 2);
@@ -761,14 +1076,28 @@ function bindNode() {
     const body = {
       name: form.name.value.trim(),
       location: form.location.value.trim(),
+      outdoor: form.outdoor.checked,
       t_off: round(U.tDeltaBack(val('t_off') ?? 0), 3),
       h_off: val('h_off') ?? 0,
       p_off: round(U.pDeltaBack(val('p_off') ?? 0), 3),
       t_min: t('t_min'), t_max: t('t_max'),
       h_min: val('h_min'), h_max: val('h_max'),
     };
+    const before = state.nodes.get(id)?.outdoor;
     const n = await patchNode(body, 'Configuration saved');
-    if (n) { fillConfigForm(n); updateNodeLive(); }
+    if (n) {
+      fillConfigForm(n);
+      updateNodeLive();
+      if (n.outdoor !== before) loadInsights();
+    }
+  });
+
+  $('#day-seg').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    state.page.dayMetric = b.dataset.dm;
+    $$('#day-seg button').forEach((x) => x.classList.toggle('on', x === b));
+    renderDaily();
   });
 
   $('#exp-range').addEventListener('change', (e) => {
@@ -838,6 +1167,225 @@ function pushLivePoint(n) {
   page.hist.until = Math.floor(n.last.ts);
   page.hist.since = page.hist.until - ({ '1h': 3600, '6h': 21600 })[page.range];
   page.chart.push(Math.floor(n.last.ts), raw == null ? null : m.conv(raw));
+}
+
+// ---------------------------------------------------------------------------
+// Compare
+// ---------------------------------------------------------------------------
+const RANGE_SECS = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400, '90d': 90 * 86400 };
+const CMETRIC = {
+  t: { label: 'Temperature', val: (p) => p[1], now: (n) => n.last.t, conv: (v) => U.t(v), unit: () => U.tUnit(), digits: () => 1, stat: 't' },
+  h: { label: 'Humidity', val: (p) => p[2], now: (n) => n.last.h, conv: (v) => v, unit: () => '%', digits: () => 1, stat: 'h' },
+  d: { label: 'Dew point', val: (p) => dewPoint(p[1], p[2]), now: (n) => dewPoint(n.last.t, n.last.h), conv: (v) => U.t(v), unit: () => U.tUnit(), digits: () => 1, stat: null },
+  p: { label: 'Pressure', val: (p) => p[3], now: (n) => n.last.p, conv: (v) => U.p(v), unit: () => ` ${U.pUnit()}`, digits: () => U.pDigits(), stat: 'p' },
+};
+
+function renderCompare(params) {
+  const view = $('#view');
+  if (!state.nodes.size) {
+    state.page = { name: 'compare-empty' };
+    view.innerHTML = emptyHtml();
+    return;
+  }
+  let saved = {};
+  try { saved = JSON.parse(store.get('murmur.compare', '{}')) || {}; } catch { /* ignore */ }
+  const pick = (k, ok, d) => (ok(params.get(k)) ? params.get(k) : ok(saved[k]) ? saved[k] : d);
+  const metric = pick('m', (v) => typeof v === 'string' && Object.hasOwn(CMETRIC, v), 't');
+  const range = pick('r', (v) => RANGES.includes(v), '24h');
+  // slot i -> node id; holes keep every selected node on its colour
+  const slots = Array(SERIES.length).fill(null);
+  const listed = params.has('n') ? params.get('n').split(',') : typeof saved.n === 'string' ? saved.n.split(',') : null;
+  if (listed) listed.slice(0, SERIES.length).forEach((id, i) => { if (state.nodes.has(id) && !slots.includes(id)) slots[i] = id; });
+  else [...state.nodes.values()].sort(byDisplayName).slice(0, SERIES.length).forEach((n, i) => { slots[i] = n.id; });
+
+  state.page = { name: 'compare', metric, range, slots, data: new Map() };
+  view.innerHTML = `
+  <header class="settings-head">
+    <div class="eyebrow">Analysis</div>
+    <h1>Compare</h1>
+  </header>
+  <section class="card chart-card">
+    <div class="chart-head">
+      <div class="seg" id="cmp-metric">
+        ${Object.entries(CMETRIC).map(([k, v]) => `<button data-metric="${k}" class="${k === metric ? 'on' : ''}">${v.label}</button>`).join('')}
+      </div>
+      <div class="seg mono" id="cmp-range">
+        ${RANGES.map((x) => `<button data-range="${x}" class="${x === range ? 'on' : ''}">${x.toUpperCase()}</button>`).join('')}
+      </div>
+    </div>
+    <div class="node-chips" id="cmp-chips" role="group" aria-label="Nodes to compare"></div>
+    <div class="chart-wrap" id="chart">
+      <canvas aria-label="Comparison chart"></canvas>
+      <div class="tip"></div>
+      <div class="chart-empty hidden"></div>
+    </div>
+    <div class="ctable-wrap"><table class="ctable" id="cmp-table"></table></div>
+  </section>`;
+
+  state.page.chart = new LineChart($('#chart'), { fmtValue: (v) => v.toFixed(1), fmtAxisTime: axisTime, fmtTipTime: tipTime });
+  renderCompareChips();
+  bindCompare();
+  syncCompareUrl();
+  loadCompare();
+  scheduleCompare();
+}
+
+const compareIds = () => state.page.slots.filter(Boolean);
+
+function syncCompareUrl() {
+  const { slots, metric, range } = state.page;
+  let last = slots.length;
+  while (last && !slots[last - 1]) last--;
+  const n = slots.slice(0, last).map((id) => id ?? '').join(',');
+  history.replaceState(null, '', `#/compare?n=${n}&m=${metric}&r=${range}`);
+  store.set('murmur.compare', JSON.stringify({ n, m: metric, r: range }));
+}
+
+function scheduleCompare() {
+  clearInterval(state.page.reload);
+  // short windows refresh often enough to feel live; long ones barely move
+  state.page.reload = setInterval(() => loadCompare(), ['1h', '6h'].includes(state.page.range) ? 30000 : 300000);
+}
+
+function renderCompareChips() {
+  const el = $('#cmp-chips');
+  if (!el) return;
+  const { slots } = state.page;
+  el.innerHTML = [...state.nodes.values()].sort(byDisplayName).map((n) => {
+    const slot = slots.indexOf(n.id);
+    const on = slot >= 0;
+    return `<button class="nchip ${on ? 'on' : ''}" data-id="${esc(n.id)}" aria-pressed="${on}">
+      <i ${on ? `style="background:var(${SERIES[slot]})"` : ''}></i>${esc(displayName(n))}${n.outdoor ? '<span class="tag">Outdoor</span>' : ''}</button>`;
+  }).join('');
+}
+
+function toggleCompare(id, force) {
+  const page = state.page;
+  if (page.name !== 'compare') return;
+  const slot = page.slots.indexOf(id);
+  const on = force ?? slot < 0;
+  if (!on && slot >= 0) {
+    page.slots[slot] = null;
+    page.data.delete(id);
+  } else if (on && slot < 0) {
+    const free = page.slots.indexOf(null);
+    if (free < 0) { toast(`Up to ${SERIES.length} nodes at once`, true); return; }
+    page.slots[free] = id;
+    loadCompare([id]);
+  }
+  syncCompareUrl();
+  renderCompareChips();
+  drawCompare();
+}
+
+function bindCompare() {
+  const page = state.page;
+  $('#cmp-metric').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    page.metric = b.dataset.metric;
+    $$('#cmp-metric button').forEach((x) => x.classList.toggle('on', x === b));
+    syncCompareUrl();
+    drawCompare();
+  });
+  $('#cmp-range').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    page.range = b.dataset.range;
+    $$('#cmp-range button').forEach((x) => x.classList.toggle('on', x === b));
+    page.data.clear();
+    syncCompareUrl();
+    scheduleCompare();
+    loadCompare();
+  });
+  $('#cmp-chips').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-id]');
+    if (b) toggleCompare(b.dataset.id);
+  });
+  // hovering a node in the legend or the table brings its line forward
+  for (const sel of ['#cmp-chips', '#cmp-table']) {
+    const el = $(sel);
+    el.addEventListener('pointerover', (e) => {
+      const id = e.target.closest('[data-id]')?.dataset.id;
+      page.chart.setHighlight(id && page.slots.includes(id) ? id : null);
+    });
+    el.addEventListener('pointerleave', () => page.chart.setHighlight(null));
+  }
+}
+
+async function loadCompare(ids = compareIds()) {
+  const page = state.page;
+  const { range } = page;
+  await Promise.all(ids.map(async (id) => {
+    try {
+      const h = await api(`/api/nodes/${encodeURIComponent(id)}/history?range=${range}&points=360`);
+      if (state.page === page && page.range === range && page.slots.includes(id)) page.data.set(id, h);
+    } catch { /* node may have been removed */ }
+  }));
+  if (state.page === page && page.range === range) drawCompare();
+}
+
+function compareSeries() {
+  const page = state.page;
+  const m = CMETRIC[page.metric];
+  const out = [];
+  page.slots.forEach((id, slot) => {
+    const h = id && page.data.get(id);
+    const n = id && state.nodes.get(id);
+    if (!h || !n) return;
+    out.push({
+      id, n, h, label: displayName(n), color: SERIES[slot],
+      points: h.points.map((p) => { const v = m.val(p); return [p[0], v == null ? null : m.conv(v)]; }),
+    });
+  });
+  return out;
+}
+
+function drawCompare() {
+  const page = state.page;
+  if (page.name !== 'compare' || !page.chart) return;
+  const m = CMETRIC[page.metric];
+  const series = compareSeries();
+  const t = now();
+  const since = series.length ? Math.min(...series.map((s) => s.h.since)) : t - RANGE_SECS[page.range];
+  const until = series.length ? Math.max(...series.map((s) => s.h.until)) : t;
+  const bucket = Math.max(1, ...series.map((s) => s.h.bucket));
+  const interval = Math.max(30, ...series.map((s) => s.n.interval || 30));
+  const gap = Math.max(bucket * 3, interval * 3, (S().resolution || 0) * 3, 90);
+  const selected = compareIds().length;
+  const emptyEl = $('#chart .chart-empty');
+  emptyEl.textContent = !selected ? 'Pick one or more nodes to compare'
+    : page.metric === 'p' ? 'None of the selected nodes measured pressure in this window'
+      : 'No readings in this window yet';
+  page.chart.setSeries(series, { since, until, gap, unit: m.unit(), fmtValue: (v) => v.toFixed(m.digits()) });
+  renderCompareTable(series);
+}
+
+function renderCompareTable(series = compareSeries()) {
+  const el = $('#cmp-table');
+  if (!el) return;
+  const m = CMETRIC[state.page.metric];
+  const d = m.digits();
+  const u = m.unit().trim();
+  const cell = (v, conv = true) => (v == null ? '<td class="num faint">—</td>'
+    : `<td class="num">${num(conv ? m.conv(v) : v, d)}<small>${u}</small></td>`);
+  if (!series.length) { el.innerHTML = ''; return; }
+  const rows = series.map((s) => {
+    let st;
+    if (m.stat) st = s.h.stats[m.stat];
+    else {
+      const vals = s.points.map((p) => p[1]).filter((v) => v != null);
+      st = vals.length ? { min: Math.min(...vals), max: Math.max(...vals), avg: vals.reduce((a, b) => a + b, 0) / vals.length } : {};
+    }
+    const conv = !!m.stat; // derived series are already converted
+    const n = state.nodes.get(s.id) ?? s.n;
+    const cur = n.online ? m.now(n) : null;
+    return `<tr data-id="${esc(s.id)}">
+      <td><a href="${nodeHref(s.id)}"><i class="sw" style="background:var(${s.color})"></i>${esc(displayName(n))}</a></td>
+      ${cell(cur)}${cell(st.min, conv)}${cell(st.avg, conv)}${cell(st.max, conv)}</tr>`;
+  });
+  el.innerHTML = `<thead><tr><th>Node</th><th class="num">Now</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th></tr></thead>
+    <tbody>${rows.join('')}</tbody>`;
 }
 
 // ---------------------------------------------------------------------------

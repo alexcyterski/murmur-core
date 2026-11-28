@@ -73,6 +73,7 @@ class Hub:
             "led": bool(node["led"]),
             "battery": None if node["battery"] is None else bool(node["battery"]),
             "sleeping": node["status"] == "sleeping" and self.is_online(node, settings),
+            "outdoor": bool(node["outdoor"]),
             "rssi": node["rssi"],
             "uptime": node["uptime"],
             "error": node["error"],

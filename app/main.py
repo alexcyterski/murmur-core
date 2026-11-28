@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, insights
 from .db import DEFAULT_SETTINGS, Database
 from .hub import INTERVAL_MAX, INTERVAL_MIN, Hub
 
@@ -70,6 +70,7 @@ class NodePatch(BaseModel):
     interval: Optional[int] = Field(None, ge=INTERVAL_MIN, le=INTERVAL_MAX)
     led: Optional[bool] = None
     battery: Optional[bool] = None
+    outdoor: Optional[bool] = None
     t_off: Optional[float] = Field(None, ge=-20, le=20)
     h_off: Optional[float] = Field(None, ge=-30, le=30)
     p_off: Optional[float] = Field(None, ge=-100, le=100)
@@ -134,13 +135,14 @@ def get_node(node_id: str):
 async def patch_node(node_id: str, patch: NodePatch):
     node = _node_or_404(node_id)
     fields = patch.model_dump(exclude_unset=True)
-    for k in ("name", "interval", "led", "battery", "t_off", "h_off", "p_off"):
+    for k in ("name", "interval", "led", "battery", "outdoor", "t_off", "h_off", "p_off"):
         if k in fields and fields[k] is None:
             fields.pop(k)  # these cannot be cleared, only changed
     if "name" in fields:
         fields["name"] = fields["name"].strip() or node["name"]
-    if "led" in fields:
-        fields["led"] = 1 if fields["led"] else 0
+    for k in ("led", "outdoor"):
+        if k in fields:
+            fields[k] = 1 if fields[k] else 0
     if "battery" in fields:
         if node["battery"] is None:
             raise HTTPException(400, "Update node firmware to enable battery mode")
@@ -178,11 +180,25 @@ async def node_history(node_id: str, range: str = "24h", points: int = Query(320
     now = int(time.time())
     since = now - span
     bucket = max(1, math.ceil(span / points))
-    data, stats = await asyncio.gather(
-        asyncio.to_thread(db.history, node_id, since, bucket),
-        asyncio.to_thread(db.stats, node_id, since),
-    )
+    data, stats = await asyncio.to_thread(db.history_stats, node_id, since, bucket, now)
     return {"range": range, "since": since, "until": now, "bucket": bucket, "points": data, "stats": stats}
+
+
+@app.get("/api/insights")
+async def get_insights():
+    """Pressure trend, damp risk and ventilation advice for every node, in °C / %RH / hPa."""
+    return await asyncio.to_thread(insights.compute, db, hub.views())
+
+
+@app.get("/api/nodes/{node_id}/daily")
+async def node_daily(
+    node_id: str,
+    days: int = Query(371, ge=1, le=3660),
+    tz: Optional[str] = Query(None, max_length=64, description="IANA time zone that defines the days, e.g. Europe/London"),
+):
+    """Daily min/avg/max rows: [date, t_min, t_avg, t_max, h_min, h_avg, h_max, p_avg]."""
+    _node_or_404(node_id)
+    return await asyncio.to_thread(insights.daily, db, node_id, days, tz)
 
 
 @app.get("/api/nodes/{node_id}/export.csv")
