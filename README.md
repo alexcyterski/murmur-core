@@ -37,6 +37,8 @@ Run `docker compose down -v` afterwards to clear the demo data.
   - Pressure trend over 3 hours, with a rough weather hint.
   - Damp risk: hours above 70 %RH in the last day.
   - Ventilation advice: whether opening a window would dry a room. This needs a node marked *Outdoor*. Outdoor nodes are left out of the dashboard's humidity and spread, and get their own Outside reading.
+  - No outdoor node? Turn on *Online weather* in Settings and search for your town. Outside conditions then come from [Open-Meteo](https://open-meteo.com) (free, no API key). The server sends only that place's coordinates, rounded to about 1 km: every 15 minutes while no outdoor node is reporting, and when you add the weather to Compare, where it charts alongside your nodes for up to the last 92 days. It's off by default.
+  - Pressure, damp and ventilation can be switched off in Settings.
   - Per-node daily highs and lows, records, and a calendar heatmap.
 - **Node control**:
   - Changes made on the dashboard are pushed to the node over MQTT: report interval, status LED, name and battery mode.

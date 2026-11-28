@@ -322,8 +322,13 @@ function handle(msg) {
       applyTheme();
       if (page.name === 'dash') renderDash();
       else if (page.name === 'settings') renderSettings();
-      else if (page.name === 'node') { updateNodeLive(); drawChart(); renderClimate(); renderDaily(); }
-      else if (page.name === 'compare') { drawCompare(); }
+      else if (page.name === 'node') { updateNodeLive(); drawChart(); renderClimate(); renderDaily(); loadInsights(); }
+      else if (page.name === 'compare') {
+        if (!weatherOn()) toggleCompare(WEATHER_ID, false);
+        else if (page.slots.includes(WEATHER_ID)) loadCompare([WEATHER_ID]); // the place may have changed
+        renderCompareChips();
+        drawCompare();
+      }
       break;
     case 'meta':
       state.meta = { ...state.meta, ...msg.meta };
@@ -383,24 +388,45 @@ function heroHtml(nodes) {
       <div><div class="k">Healthy</div><div class="v">${nodes.filter((n) => n.online).length}<small>/ ${nodes.length}</small></div></div>
       <div><div class="k">Humidity</div><div class="v">${num(hAvg, 0)}<small>%</small></div></div>
       <div><div class="k">Spread</div><div class="v">${lo == null ? '—' : `${num(U.t(lo))}–${num(U.t(hi))}`}<small>°</small></div></div>
-      ${nodes.some((n) => n.outdoor) ? `<div><div class="k">Outside</div><div class="v">${num(U.t(tOut))}<small>°</small></div></div>` : ''}
+      ${outsideStat(nodes, tOut)}
     </div>`;
+}
+
+/** Outside conditions from the online weather feed, when that is what insights are using. */
+const weatherRef = () => (S().insights && state.insights?.outdoor?.source === 'weather' ? state.insights.outdoor : null);
+const weatherFrom = (w) => `${w.provider}${w.place ? ` · ${w.place}` : ''}`;
+
+function outsideStat(nodes, tOut) {
+  if (nodes.some((n) => n.outdoor)) {
+    return `<div><div class="k">Outside</div><div class="v">${num(U.t(tOut))}<small>°</small></div></div>`;
+  }
+  const w = weatherRef();
+  if (!w) return '';
+  return `<div title="${esc(`Online weather: ${weatherFrom(w)}, updated ${clock(w.ts)}`)}"><div class="k">Weather</div><div class="v">${num(U.t(w.t))}<small>° · ${num(w.h, 0)}%</small></div></div>`;
 }
 
 async function loadInsights() {
   const page = state.page;
+  if (!S().insights) {
+    state.insights = null;
+    return;
+  }
   try {
     state.insights = await api('/api/insights');
     if (state.page !== page) return;
-    if (page.name === 'dash') renderInsightStrip();
-    else if (page.name === 'node') renderClimate();
+    if (page.name === 'dash') {
+      renderInsightStrip();
+      const hero = $('#dash-hero');
+      if (hero) hero.innerHTML = heroHtml(sortedNodes()); // the weather stat depends on insights
+    } else if (page.name === 'node') renderClimate();
   } catch { /* keep showing the last result */ }
 }
 
 function renderInsightStrip() {
   const el = $('#insights');
   const ins = state.insights;
-  if (!el || !ins) return;
+  if (!el) return;
+  if (!ins?.enabled || !S().insights) { el.classList.add('hidden'); return; }
   const chips = insightChips(ins);
   el.innerHTML = chips.map((c) =>
     `<a class="chip ${c.cls}" href="${nodeHref(c.id)}">${ICON[c.icon]}${esc(c.text)}</a>`).join('');
@@ -587,7 +613,7 @@ function nodeHtml(n) {
     <div class="stats" id="stats"></div>
   </section>
 
-  <section class="card card-pad" style="margin-top:14px">
+  <section class="card card-pad ${S().insights ? '' : 'hidden'}" id="climate-card" style="margin-top:14px">
     <h3>Climate</h3>
     <div class="ins-grid" id="climate"></div>
   </section>
@@ -716,7 +742,9 @@ function renderClimate() {
   const el = $('#climate');
   const n = state.nodes.get(state.page.id);
   if (!el || !n) return;
-  const ins = state.insights;
+  $('#climate-card').classList.toggle('hidden', !S().insights);
+  if (!S().insights) return;
+  const ins = state.insights?.enabled ? state.insights : null;
   const i = ins?.nodes[n.id];
   const tile = (k, v, d, { icon = null, cls = '' } = {}) =>
     `<div class="ins ${cls}"><div class="k">${k}</div><div class="v">${icon ? ICON[icon] : ''}<span>${v}</span></div><div class="d">${d}</div></div>`;
@@ -750,16 +778,22 @@ function renderClimate() {
   if (n.outdoor) {
     vent = tile('Ventilation', 'Reference', `Indoor nodes are compared against this one · ${ah(absHumidity(n.last.t, n.last.h))}`, { icon: 'wind' });
   } else if (!ins.outdoor) {
-    vent = tile('Ventilation', '—', 'Mark a node as outdoor in its configuration to get advice');
+    vent = tile('Ventilation', '—', S().weather
+      ? 'Waiting for online weather · check the place in Settings'
+      : 'Mark a node as outdoor, or turn on online weather in Settings, to get advice');
   } else if (!v) {
     vent = tile('Ventilation', '—', 'Needs a current temperature and humidity reading');
-  } else if (v.action === 'open') {
-    vent = tile('Ventilation', 'Open a window',
-      `Outside air would be ~${num(v.rh_after, 0)}% RH at room temperature${v.brief ? ' · It’s much colder out, so 5–10 min is enough' : ''}`, { icon: 'wind' });
-  } else if (v.action === 'closed') {
-    vent = tile('Ventilation', 'Keep closed', `Outside air holds more moisture: ${ah(v.ah_out)} vs ${ah(v.ah_in)} inside`, { icon: 'closed' });
   } else {
-    vent = tile('Ventilation', 'No need', `Inside ${ah(v.ah_in)}, outside ${ah(v.ah_out)} · ~${num(v.rh_after, 0)}% RH if let in`);
+    // say where "outside" comes from when it isn't one of the user's own nodes
+    const src = ins.outdoor.source === 'weather' ? ` · Outside from ${esc(weatherFrom(ins.outdoor))}` : '';
+    if (v.action === 'open') {
+      vent = tile('Ventilation', 'Open a window',
+        `Outside air would be ~${num(v.rh_after, 0)}% RH at room temperature${v.brief ? ' · It’s much colder out, so 5–10 min is enough' : ''}${src}`, { icon: 'wind' });
+    } else if (v.action === 'closed') {
+      vent = tile('Ventilation', 'Keep closed', `Outside air holds more moisture: ${ah(v.ah_out)} vs ${ah(v.ah_in)} inside${src}`, { icon: 'closed' });
+    } else {
+      vent = tile('Ventilation', 'No need', `Inside ${ah(v.ah_in)}, outside ${ah(v.ah_out)} · ~${num(v.rh_after, 0)}% RH if let in${src}`);
+    }
   }
   el.innerHTML = pressure + damp + vent;
 }
@@ -1195,7 +1229,8 @@ function renderCompare(params) {
   // slot i -> node id; holes keep every selected node on its colour
   const slots = Array(SERIES.length).fill(null);
   const listed = params.has('n') ? params.get('n').split(',') : typeof saved.n === 'string' ? saved.n.split(',') : null;
-  if (listed) listed.slice(0, SERIES.length).forEach((id, i) => { if (state.nodes.has(id) && !slots.includes(id)) slots[i] = id; });
+  const usable = (id) => state.nodes.has(id) || (id === WEATHER_ID && weatherOn());
+  if (listed) listed.slice(0, SERIES.length).forEach((id, i) => { if (usable(id) && !slots.includes(id)) slots[i] = id; });
   else [...state.nodes.values()].sort(byDisplayName).slice(0, SERIES.length).forEach((n, i) => { slots[i] = n.id; });
 
   state.page = { name: 'compare', metric, range, slots, data: new Map() };
@@ -1236,8 +1271,10 @@ function syncCompareUrl() {
   const { slots, metric, range } = state.page;
   let last = slots.length;
   while (last && !slots[last - 1]) last--;
-  const n = slots.slice(0, last).map((id) => id ?? '').join(',');
-  history.replaceState(null, '', `#/compare?n=${n}&m=${metric}&r=${range}`);
+  const ids = slots.slice(0, last);
+  const n = ids.map((id) => id ?? '').join(',');
+  // encode so the weather line's '+' (and anything odd in a node id) survives the query string
+  history.replaceState(null, '', `#/compare?n=${ids.map((id) => (id ? encodeURIComponent(id) : '')).join(',')}&m=${metric}&r=${range}`);
   store.set('murmur.compare', JSON.stringify({ n, m: metric, r: range }));
 }
 
@@ -1251,12 +1288,30 @@ function renderCompareChips() {
   const el = $('#cmp-chips');
   if (!el) return;
   const { slots } = state.page;
-  el.innerHTML = [...state.nodes.values()].sort(byDisplayName).map((n) => {
-    const slot = slots.indexOf(n.id);
+  const chip = (id, label, tag) => {
+    const slot = slots.indexOf(id);
     const on = slot >= 0;
-    return `<button class="nchip ${on ? 'on' : ''}" data-id="${esc(n.id)}" aria-pressed="${on}">
-      <i ${on ? `style="background:var(${SERIES[slot]})"` : ''}></i>${esc(displayName(n))}${n.outdoor ? '<span class="tag">Outdoor</span>' : ''}</button>`;
-  }).join('');
+    return `<button class="nchip ${on ? 'on' : ''}" data-id="${esc(id)}" aria-pressed="${on}">
+      <i ${on ? `style="background:var(${SERIES[slot]})"` : ''}></i>${esc(label)}${tag ? `<span class="tag">${tag}</span>` : ''}</button>`;
+  };
+  const chips = [...state.nodes.values()].sort(byDisplayName).map((n) => chip(n.id, displayName(n), n.outdoor ? 'Outdoor' : ''));
+  if (weatherOn()) chips.push(chip(WEATHER_ID, weatherLabel(), 'Online'));
+  el.innerHTML = chips.join('');
+}
+
+// -- the online weather feed as a pseudo-node in Compare -------------------------
+// '+' is an MQTT wildcard, so no real node id can contain it
+const WEATHER_ID = '+weather';
+const weatherOn = () => !!(S().insights && S().weather && S().weather_lat != null);
+const weatherLabel = () => `${(S().weather_place || 'Outside').split(',')[0]} weather`;
+
+/** Enough of a node for the chart and table: name, freshness and the latest reading. */
+function weatherNode(h) {
+  const last = [...h.points].reverse().find((p) => p[1] != null || p[2] != null) ?? [null, null, null, null];
+  return {
+    id: WEATHER_ID, name: weatherLabel(), location: weatherLabel(), online: true, interval: h.bucket,
+    last: { ts: last[0], t: last[1], h: last[2], p: last[3] },
+  };
 }
 
 function toggleCompare(id, force) {
@@ -1318,9 +1373,17 @@ async function loadCompare(ids = compareIds()) {
   const { range } = page;
   await Promise.all(ids.map(async (id) => {
     try {
-      const h = await api(`/api/nodes/${encodeURIComponent(id)}/history?range=${range}&points=360`);
+      const h = await api(id === WEATHER_ID
+        ? `/api/weather/history?range=${range}`
+        : `/api/nodes/${encodeURIComponent(id)}/history?range=${range}&points=360`);
       if (state.page === page && page.range === range && page.slots.includes(id)) page.data.set(id, h);
-    } catch { /* node may have been removed */ }
+    } catch (e) {
+      // a node may have been removed; the weather service may be unreachable
+      if (id === WEATHER_ID && state.page === page && !page.weatherWarned) {
+        page.weatherWarned = true; // once per visit, not on every refresh
+        toast(e.message, true);
+      }
+    }
   }));
   if (state.page === page && page.range === range) drawCompare();
 }
@@ -1331,7 +1394,7 @@ function compareSeries() {
   const out = [];
   page.slots.forEach((id, slot) => {
     const h = id && page.data.get(id);
-    const n = id && state.nodes.get(id);
+    const n = h && (id === WEATHER_ID ? weatherNode(h) : state.nodes.get(id));
     if (!h || !n) return;
     out.push({
       id, n, h, label: displayName(n), color: SERIES[slot],
@@ -1381,7 +1444,7 @@ function renderCompareTable(series = compareSeries()) {
     const n = state.nodes.get(s.id) ?? s.n;
     const cur = n.online ? m.now(n) : null;
     return `<tr data-id="${esc(s.id)}">
-      <td><a href="${nodeHref(s.id)}"><i class="sw" style="background:var(${s.color})"></i>${esc(displayName(n))}</a></td>
+      <td><a href="${s.id === WEATHER_ID ? '#/settings' : nodeHref(s.id)}"><i class="sw" style="background:var(${s.color})"></i>${esc(displayName(n))}</a></td>
       ${cell(cur)}${cell(st.min, conv)}${cell(st.avg, conv)}${cell(st.max, conv)}</tr>`;
   });
   el.innerHTML = `<thead><tr><th>Node</th><th class="num">Now</th><th class="num">Min</th><th class="num">Avg</th><th class="num">Max</th></tr></thead>
@@ -1401,6 +1464,70 @@ function select(key, options) {
   const cur = S()[key];
   return `<select class="input" data-set="${key}" style="width:auto;min-width:160px">${options.map(([v, l]) =>
     `<option value="${esc(JSON.stringify(v))}" ${v === cur ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+}
+
+function toggle(key, label) {
+  return `<label class="switch"><input type="checkbox" data-toggle="${key}" ${S()[key] ? 'checked' : ''} aria-label="${esc(label)}"><span></span></label>`;
+}
+
+// -- online weather (settings) --------------------------------------------------
+async function loadWeatherStatus(retry = true) {
+  const page = state.page;
+  const el = $('#wx-status');
+  if (!el) return;
+  let w;
+  try { w = await api('/api/weather'); } catch { return; }
+  if (state.page !== page || !$('#wx-status')) return;
+  const s = S();
+  const node = [...state.nodes.values()].find((n) => n.outdoor && n.online && n.last.t != null && n.last.h != null);
+  const place = s.weather_place ? esc(s.weather_place) : '';
+  let text;
+  if (s.weather_lat == null) text = 'No place set yet: search below';
+  else if (node) text = `${place} · Not used while ${esc(displayName(node))} is reporting from outdoors`;
+  else if (w.current) text = `${place} · ${num(U.t(w.current.t))}${U.tUnit()}, ${num(w.current.h, 0)}% · updated ${clock(w.current.ts)}`;
+  else if (w.error) text = `${place} · Couldn't get the weather: ${esc(w.error)}`;
+  else {
+    text = `${place} · Fetching…`;
+    if (retry) setTimeout(() => loadWeatherStatus(false), 3000); // the server fetches right after a change
+  }
+  el.innerHTML = text;
+}
+
+function bindWeatherSearch() {
+  const input = $('#wx-q');
+  const list = $('#wx-results');
+  if (!input) return;
+  let timer = 0, seq = 0, results = [];
+  const show = (html) => { list.innerHTML = html; };
+  const search = async () => {
+    const q = input.value.trim();
+    const mine = ++seq;
+    if (q.length < 2) { results = []; show(''); return; }
+    show('<div class="hint">Searching…</div>');
+    try {
+      results = (await api(`/api/weather/places?q=${encodeURIComponent(q)}`)).results;
+      if (mine !== seq) return; // a newer search is running
+      show(results.length
+        ? results.map((r, i) => `<button type="button" role="option" data-i="${i}">${esc(r.label)}<span class="faint mono">${r.lat.toFixed(2)}, ${r.lon.toFixed(2)}</span></button>`).join('')
+        : '<div class="hint">No matching places</div>');
+    } catch (e) {
+      if (mine === seq) show(`<div class="hint">${esc(e.message)}</div>`);
+    }
+  };
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 400); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); search(); }
+    else if (e.key === 'Escape') { input.value = ''; seq++; show(''); }
+  });
+  list.addEventListener('click', async (e) => {
+    const r = results[e.target.closest('[data-i]')?.dataset.i];
+    if (!r) return;
+    try {
+      state.settings = await api('/api/settings', { method: 'PUT', body: { weather_place: r.label, weather_lat: r.lat, weather_lon: r.lon } });
+      renderSettings();
+      toast(`Weather place set to ${r.label}`);
+    } catch (err) { toast(err.message, true); }
+  });
 }
 
 function bytes(n) {
@@ -1437,6 +1564,21 @@ function renderSettings() {
         <div class="row"><div class="label">Clock</div>${seg('time_format', [['24h', '24-hour'], ['12h', '12-hour']])}</div>
         <div class="row"><div><div class="label">Card trend window</div><div class="hint">Sparkline range on the dashboard</div></div>${seg('spark_range', [['1h', '1H'], ['6h', '6H'], ['24h', '24H']], 'mono')}</div>
         <div class="row"><div class="label">Sort nodes by</div>${select('sort_by', [['name', 'Name'], ['location', 'Location'], ['temperature', 'Temperature'], ['recent', 'Last report']])}</div>
+      </section>
+      <section class="card">
+        <h3>Climate insights</h3>
+        <div class="row"><div><div class="label">Insights</div><div class="hint">Pressure trend, damp risk and ventilation advice on the dashboard and node pages</div></div>${toggle('insights', 'Climate insights')}</div>
+        <div class="row ${s.insights ? '' : 'hidden'}"><div><div class="label">Online weather</div><div class="hint">When no node is marked outdoor, get outside temperature and humidity from Open-Meteo, and add the weather as a line in Compare. Only the place's coordinates, rounded to about 1 km, are sent: every 15 minutes while it's needed for advice, and when you chart it.</div></div>${toggle('weather', 'Online weather')}</div>
+        <div class="row ${s.insights && s.weather ? '' : 'hidden'}">
+          <div class="wx">
+            <div class="label">Place</div>
+            <div class="hint" id="wx-status">${s.weather_place ? esc(s.weather_place) : 'No place set yet'}</div>
+            <div class="wx-search">
+              <input class="input" id="wx-q" type="search" maxlength="80" autocomplete="off" placeholder="Search a town or city" aria-label="Search for a place">
+              <div class="wx-results" id="wx-results" role="listbox" aria-label="Matching places"></div>
+            </div>
+          </div>
+        </div>
       </section>
     </div>
     <div style="display:grid;gap:14px">
@@ -1478,6 +1620,10 @@ function renderSettings() {
       if (b) save(key, JSON.parse(b.dataset.v));
     });
   });
+  $$('[data-toggle]').forEach((el) => el.addEventListener('change', () => save(el.dataset.toggle, el.checked)));
+  bindWeatherSearch();
+  if (s.insights && s.weather) loadWeatherStatus();
+
   $('#reset').addEventListener('click', async () => {
     if (!confirm('Restore all settings to their defaults?')) return;
     state.settings = await api('/api/settings/reset', { method: 'POST' });

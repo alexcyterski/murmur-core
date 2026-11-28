@@ -126,10 +126,16 @@ def ventilation(node: dict, outdoor: dict | None) -> dict | None:
     }
 
 
-def compute(db: Database, views: list[dict], now: int | None = None) -> dict:
+def compute(db: Database, views: list[dict], now: int | None = None, fallback: dict | None = None) -> dict:
+    """fallback: an outside reading from elsewhere (online weather), used only when no
+    outdoor node is reporting."""
     now = int(now or time.time())
     settings = db.settings()
     outdoor = outdoor_reference(views)
+    if outdoor is not None:
+        outdoor["source"] = "nodes"
+    else:
+        outdoor = fallback
     out = {}
     for n in views:
         every = spacing(n, settings)
@@ -138,7 +144,7 @@ def compute(db: Database, views: list[dict], now: int | None = None) -> dict:
             "damp": None if n["outdoor"] else damp_risk(db, n["id"], now, every),
             "vent": ventilation(n, outdoor),
         }
-    return {"generated": now, "outdoor": outdoor, "nodes": out}
+    return {"enabled": True, "generated": now, "outdoor": outdoor, "nodes": out}
 
 
 # -- daily rollups ------------------------------------------------------------

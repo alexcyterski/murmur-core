@@ -75,6 +75,11 @@ DEFAULT_SETTINGS: dict = {
     "retention_days": 90,      # 0 = keep forever
     "resolution": 0,           # min seconds between stored points (0 = store every reading)
     "offline_after": 180,      # seconds without data before a node is considered offline
+    "insights": True,          # pressure trend, damp risk and ventilation advice
+    "weather": False,          # fetch outside conditions online when no node is outdoors
+    "weather_place": "",       # label of the chosen place, for display
+    "weather_lat": None,       # rounded to ~1 km before it is stored
+    "weather_lon": None,
 }
 
 NODE_COLUMNS = {

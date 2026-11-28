@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from . import __version__, insights
 from .db import DEFAULT_SETTINGS, Database
 from .hub import INTERVAL_MAX, INTERVAL_MIN, Hub
+from .weather import Weather, round_coord
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -43,11 +44,18 @@ RANGES = {
 
 db = Database(str(Path(DATA_DIR) / "murmur.db"))
 hub = Hub(db, BASE_TOPIC)
+weather = Weather(db)
+
+WEATHER_SETTINGS = {"insights", "weather", "weather_lat", "weather_lon"}
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    tasks = [asyncio.create_task(hub.watchdog()), asyncio.create_task(hub.retention())]
+    tasks = [
+        asyncio.create_task(hub.watchdog()),
+        asyncio.create_task(hub.retention()),
+        asyncio.create_task(weather.run(lambda: hub.views())),
+    ]
     if DEMO:
         from .demo import run_demo
         log.info("demo mode enabled - simulating nodes")
@@ -95,6 +103,11 @@ class SettingsPatch(BaseModel):
     retention_days: Optional[int] = Field(None, ge=0, le=3650)
     resolution: Optional[int] = Field(None, ge=0, le=3600)
     offline_after: Optional[int] = Field(None, ge=30, le=86400)
+    insights: Optional[bool] = None
+    weather: Optional[bool] = None
+    weather_place: Optional[str] = Field(None, max_length=120)
+    weather_lat: Optional[float] = Field(None, ge=-90, le=90)
+    weather_lon: Optional[float] = Field(None, ge=-180, le=180)
 
 
 def _node_or_404(node_id: str) -> dict:
@@ -187,7 +200,10 @@ async def node_history(node_id: str, range: str = "24h", points: int = Query(320
 @app.get("/api/insights")
 async def get_insights():
     """Pressure trend, damp risk and ventilation advice for every node, in °C / %RH / hPa."""
-    return await asyncio.to_thread(insights.compute, db, hub.views())
+    settings = db.settings()
+    if not settings["insights"]:
+        return {"enabled": False, "generated": int(time.time()), "outdoor": None, "nodes": {}}
+    return await asyncio.to_thread(insights.compute, db, hub.views(), None, weather.reference(settings))
 
 
 @app.get("/api/nodes/{node_id}/daily")
@@ -233,7 +249,14 @@ def get_settings():
 @app.put("/api/settings")
 async def put_settings(patch: SettingsPatch):
     values = {k: v for k, v in patch.model_dump(exclude_unset=True).items() if v is not None}
+    for k in ("weather_lat", "weather_lon"):
+        if k in values:
+            values[k] = round_coord(values[k])  # never store more precision than is sent
+    if "weather_place" in values:
+        values["weather_place"] = values["weather_place"].strip()
     settings = db.save_settings(values)
+    if WEATHER_SETTINGS & values.keys():
+        weather.wake()
     await hub.broadcast({"type": "settings", "settings": settings})
     return settings
 
@@ -241,8 +264,39 @@ async def put_settings(patch: SettingsPatch):
 @app.post("/api/settings/reset")
 async def reset_settings():
     settings = db.save_settings(DEFAULT_SETTINGS)
+    weather.wake()
     await hub.broadcast({"type": "settings", "settings": settings})
     return settings
+
+
+@app.get("/api/weather")
+def get_weather():
+    """Online weather status: whether it's on, the place, and the latest usable reading."""
+    return weather.status(db.settings())
+
+
+@app.get("/api/weather/history")
+async def weather_history(range: str = "24h"):
+    """Outside conditions from the online weather feed over a range, shaped like a node's history."""
+    span = _range(range)
+    try:
+        out = await weather.history(db.settings(), span)
+    except LookupError as e:
+        raise HTTPException(404, "Online weather is off or has no place set") from e
+    except Exception as e:
+        log.warning("weather history failed: %s", e)
+        raise HTTPException(502, "Couldn't reach the weather service") from e
+    return {"range": range, **out}
+
+
+@app.get("/api/weather/places")
+async def weather_places(q: str = Query(..., min_length=2, max_length=80)):
+    """Place search for the weather location (Open-Meteo geocoding)."""
+    try:
+        return {"results": await weather.search(q.strip())}
+    except Exception as e:
+        log.warning("place search failed: %s", e)
+        raise HTTPException(502, "Couldn't reach the place search service") from e
 
 
 @app.websocket("/ws")
