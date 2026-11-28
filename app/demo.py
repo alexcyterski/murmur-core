@@ -38,7 +38,7 @@ async def run_demo(hub: Hub, interval: int = 5) -> None:
         rows = []
         for i, (nid, loc, sensor, bt, bh, hp, swing, outdoor) in enumerate(DEMO_NODES):
             db.create_node(nid, nid, now - 30 * 86400)
-            db.update_node(nid, location=loc, sensor=sensor, fw="1.1.0", model="ESP32-C3",
+            db.update_node(nid, location=loc, sensor=sensor, fw="1.2.0", model="ESP32-C3",
                            ip=f"192.168.1.{40 + i}", mac=f"A0:76:4E:{nid[-6:-4]}:{nid[-4:-2]}:{nid[-2:]}".upper(),
                            interval=interval, status="online", outdoor=int(outdoor))
             ts = int(now - 30 * 86400)
