@@ -5,6 +5,7 @@ const TIME_STEPS = [60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 864
 const LABEL_MAX = 14;          // direct-label characters before truncating
 const LABEL_SERIES_MAX = 4;    // direct labels only while they stay readable
 const LABEL_MIN_WIDTH = 520;   // and only when the chart is wide enough
+const READING_DOT_SPACING = 10; // px per reading before smoothed series also show each reading as a dot
 
 function niceStep(span, count) {
   const raw = span / Math.max(1, count);
@@ -43,6 +44,90 @@ function nearest(points, t) {
   return Math.abs(points[lo][0] - t) <= Math.abs(points[hi][0] - t) ? points[lo] : points[hi];
 }
 
+/**
+ * Gaussian-weighted moving average over time, so sensor quantisation (e.g. a
+ * reading flickering between 20.89 and 20.99) reads as a calm trend. Sigma
+ * scales with the typical sample spacing (with an optional floor, so dense
+ * short ranges calm down too); samples further apart than `gap` are never
+ * blended together. The line still ends exactly on the latest reading: the
+ * one-sided average there would otherwise lag a rising or falling trend, so
+ * the difference is eased back in over the last few samples.
+ */
+const SMOOTH_SIGMA = 2;      // in median sample spacings
+const SMOOTH_SPAN = 1 / 100; // but at least this share of the visible span
+
+export function smoothPoints(points, gap = Infinity, minSigma = 0) {
+  if (points.length < 3) return points;
+  const dts = [];
+  for (let i = 1; i < points.length; i++) {
+    const dt = points[i][0] - points[i - 1][0];
+    if (dt > 0 && dt <= gap) dts.push(dt);
+  }
+  if (!dts.length) return points;
+  dts.sort((a, b) => a - b);
+  const sigma = Math.max(SMOOTH_SIGMA * dts[dts.length >> 1], minSigma);
+  const reach = 3 * sigma;
+  const out = new Array(points.length);
+  const span = new Array(points.length); // [min, max] of the readings each average was taken over
+  let start = 0; // first index of the current gap-free run
+  for (let i = 0; i < points.length; i++) {
+    if (i && points[i][0] - points[i - 1][0] > gap) start = i;
+    const t = points[i][0];
+    let sw = 0, sv = 0, lo = Infinity, hi = -Infinity;
+    for (let j = i; j >= start && t - points[j][0] <= reach; j--) {
+      const w = Math.exp(-0.5 * ((t - points[j][0]) / sigma) ** 2);
+      sw += w; sv += w * points[j][1];
+      lo = Math.min(lo, points[j][1]); hi = Math.max(hi, points[j][1]);
+    }
+    for (let j = i + 1; j < points.length && points[j][0] - t <= reach && points[j][0] - points[j - 1][0] <= gap; j++) {
+      const w = Math.exp(-0.5 * ((points[j][0] - t) / sigma) ** 2);
+      sw += w; sv += w * points[j][1];
+      lo = Math.min(lo, points[j][1]); hi = Math.max(hi, points[j][1]);
+    }
+    out[i] = [t, sv / sw];
+    span[i] = [lo, hi];
+  }
+  // Ease the end onto the latest reading. Kept within the readings around each point, so an outlier
+  // just before the end can't push its neighbours past anything that was actually measured.
+  const last = points.length - 1, end = points[last][0];
+  const lag = points[last][1] - out[last][1];
+  for (let k = last; k >= start && end - points[k][0] <= reach; k--) {
+    const v = out[k][1] + lag * Math.exp(-0.5 * ((end - points[k][0]) / sigma) ** 2);
+    out[k][1] = Math.min(span[k][1], Math.max(span[k][0], v));
+  }
+  out[last][1] = points[last][1];
+  return out;
+}
+
+/**
+ * Monotone cubic interpolation (Fritsch–Carlson, as d3.curveMonotoneX) over
+ * screen-space [x, y] points: smooth bends that never overshoot the data.
+ * Returns [x0, y0, [[c1x, c1y, c2x, c2y, x, y], ...]].
+ */
+function monotoneCurve(xy) {
+  const n = xy.length;
+  const sign = (v) => (v < 0 ? -1 : 1);
+  const h = [], s = [];
+  for (let i = 0; i < n - 1; i++) {
+    h[i] = xy[i + 1][0] - xy[i][0];
+    s[i] = h[i] ? (xy[i + 1][1] - xy[i][1]) / h[i] : 0;
+  }
+  const m = new Array(n);
+  for (let i = 1; i < n - 1; i++) {
+    const p = h[i - 1] + h[i] ? (s[i - 1] * h[i] + s[i] * h[i - 1]) / (h[i - 1] + h[i]) : 0;
+    m[i] = (sign(s[i - 1]) + sign(s[i])) * Math.min(Math.abs(s[i - 1]), Math.abs(s[i]), 0.5 * Math.abs(p)) || 0;
+  }
+  m[0] = n > 2 ? (3 * s[0] - m[1]) / 2 : s[0];
+  m[n - 1] = n > 2 ? (3 * s[n - 2] - m[n - 2]) / 2 : s[0];
+  const segs = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dx = h[i] / 3;
+    const [x0, y0] = xy[i], [x1, y1] = xy[i + 1];
+    segs.push([x0 + dx, y0 + dx * m[i], x1 - dx, y1 - dx * m[i + 1], x1, y1]);
+  }
+  return [xy[0][0], xy[0][1], segs];
+}
+
 export class LineChart {
   /**
    * @param {HTMLElement} host   element containing a <canvas> and a .tip
@@ -78,20 +163,22 @@ export class LineChart {
     this.canvas.removeEventListener('pointerleave', this._onLeave);
   }
 
-  /** Single series in the accent colour, with area fill and min/max labels. */
+  /** Single smoothed series in the accent colour, with area fill and min/max labels. */
   setData(points, domain) {
-    this.setSeries([{ id: '', points, fill: true, markers: true }], domain);
+    this.setSeries([{ id: '', points, fill: true, markers: true, smooth: true }], domain);
   }
 
   /**
-   * series: [{ id, label?, color? ('--css-var' or a colour), points: [[ts, v|null], ...], fill?, markers? }]
+   * series: [{ id, label?, color? ('--css-var' or a colour), points: [[ts, v|null], ...], fill?, markers?, smooth?, curve? }]
    * domain: { since, until, gap (seconds that breaks a line), unit?, fmtValue? }
+   * A `smooth` series draws a smoothed copy (`points`) of its readings (`raw`); the axis, hover
+   * tooltip and min/max labels always use the readings themselves. `curve` draws curves without averaging.
    */
   setSeries(series, { since, until, gap, unit, fmtValue }) {
-    this.series = series.map((s) => ({ ...s, points: s.points.filter((p) => p[1] != null && Number.isFinite(p[1])) }));
     this.since = since;
     this.until = until;
     this.gap = gap;
+    this.series = series.map((s) => this.prepare({ ...s, raw: s.points.filter((p) => p[1] != null && Number.isFinite(p[1])) }));
     if (unit !== undefined) this.opts.unit = unit;
     if (fmtValue) this.opts.fmtValue = fmtValue;
     this.hover = null;
@@ -114,10 +201,16 @@ export class LineChart {
     const span = this.until - this.since;
     this.until = Math.max(this.until, ts);
     this.since = this.until - span;
-    s.points.push([ts, value]);
-    while (s.points.length && s.points[0][0] < this.since) s.points.shift();
+    s.raw.push([ts, value]);
+    while (s.raw.length && s.raw[0][0] < this.since) s.raw.shift();
+    this.prepare(s);
     if (this.empty) this.empty.classList.add('hidden');
     this.draw();
+  }
+
+  prepare(s) {
+    s.points = s.smooth ? smoothPoints(s.raw, this.gap, (this.until - this.since) * SMOOTH_SPAN) : s.raw;
+    return s;
   }
 
   get labelled() { return this.series.some((s) => s.label != null); }
@@ -144,7 +237,7 @@ export class LineChart {
   }
 
   scales(L) {
-    const vals = this.series.flatMap((s) => s.points.map((p) => p[1]));
+    const vals = this.series.flatMap((s) => s.raw.map((p) => p[1]));
     let lo = Math.min(...vals), hi = Math.max(...vals);
     if (!vals.length) { lo = 0; hi = 1; }
     if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
@@ -247,7 +340,14 @@ export class LineChart {
           ctx.beginPath(); ctx.arc(S.x(seg[0][0]), S.y(seg[0][1]), 2, 0, Math.PI * 2); ctx.fill();
           continue;
         }
-        const path = () => seg.forEach(([t, v], i) => (i ? ctx.lineTo(S.x(t), S.y(v)) : ctx.moveTo(S.x(t), S.y(v))));
+        const xy = seg.map(([t, v]) => [S.x(t), S.y(v)]);
+        const path = s.smooth || s.curve
+          ? () => {
+            const [x0, y0, curves] = monotoneCurve(xy);
+            ctx.moveTo(x0, y0);
+            for (const c of curves) ctx.bezierCurveTo(...c);
+          }
+          : () => xy.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
         if (grad) {
           ctx.beginPath();
           path();
@@ -265,16 +365,25 @@ export class LineChart {
         ctx.lineCap = 'round';
         ctx.stroke();
       }
+      // when readings are far enough apart to tell apart, show them under the smoothed line
+      if (s.smooth && s.raw.length && L.pw / s.raw.length >= READING_DOT_SPACING) {
+        ctx.fillStyle = col;
+        for (const [t, v] of s.raw) { ctx.beginPath(); ctx.arc(S.x(t), S.y(v), 2.25, 0, Math.PI * 2); ctx.fill(); }
+      }
     }
     ctx.globalAlpha = 1;
     ctx.restore();
 
     // selective direct labels: min & max of a lone series
     const solo = visible.length === 1 && visible[0].markers ? visible[0] : null;
-    if (solo && solo.points.length > 2 && !this.hover) {
-      const pts = solo.points;
+    if (solo && solo.raw.length > 2 && !this.hover) {
+      // the real extremes; when a quantised value repeats, label the one nearest the drawn peak/trough
+      const pts = solo.raw, sm = solo.points;
       let mi = 0, ma = 0;
-      pts.forEach((p, i) => { if (p[1] < pts[mi][1]) mi = i; if (p[1] > pts[ma][1]) ma = i; });
+      pts.forEach((p, i) => {
+        if (p[1] < pts[mi][1] || (p[1] === pts[mi][1] && sm[i][1] < sm[mi][1])) mi = i;
+        if (p[1] > pts[ma][1] || (p[1] === pts[ma][1] && sm[i][1] > sm[ma][1])) ma = i;
+      });
       if (pts[ma][1] - pts[mi][1] > S.step * 0.25) {
         const c = { accent: this.color(solo, accent), surface, ink3, mono };
         this.marker(ctx, pts[ma], 'MAX', -1, c, L);
@@ -353,12 +462,12 @@ export class LineChart {
     const rect = this.canvas.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const t = this.since + ((px - this.L.pad.l) / this.L.pw) * (this.until - this.since);
-    // snap to the closest point of any series, then collect every series' value at that time
-    const near = visible.map((s) => ({ s, p: nearest(s.points, t) }));
+    // snap to the closest reading of any series, then collect every series' reading at that time
+    const near = visible.map((s) => ({ s, p: nearest(s.raw, t) }));
     const anchor = near.reduce((a, b) => (Math.abs(b.p[0] - t) < Math.abs(a.p[0] - t) ? b : a)).p[0];
     const tol = Math.max(this.gap / 2, ((this.until - this.since) / this.L.pw) * 6);
     const hits = visible
-      .map((s) => ({ s, p: nearest(s.points, anchor) }))
+      .map((s) => ({ s, p: nearest(s.raw, anchor) }))
       .filter(({ p }) => Math.abs(p[0] - anchor) <= tol);
     this.hover = { t: anchor, hits };
     this.draw();
@@ -385,16 +494,42 @@ export class LineChart {
   }
 }
 
-/** Build an inline SVG sparkline (line + soft area) from [[ts, v], ...]. */
-export function sparkline(points, since, until) {
-  const pts = points.filter((p) => p[1] != null);
-  if (pts.length < 2) return '<svg class="spark" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true"></svg>';
-  let lo = Math.min(...pts.map((p) => p[1])), hi = Math.max(...pts.map((p) => p[1]));
+/**
+ * Build an inline SVG sparkline (smoothed line + soft area) from [[ts, v], ...].
+ * Points are drawn as given (the caller trims them to the window; one starting
+ * just before it is clipped at the edge). The line breaks wherever readings are
+ * more than `gap` seconds apart. `live`,
+ * the node's latest reading, is appended so the line ends on the number shown
+ * on the card; it joins the history if it is within `liveGap` of the last point
+ * (the history is refetched only now and then, so it needs more slack).
+ */
+export function sparkline(points, since, until, { gap = Infinity, live = null, liveGap = gap } = {}) {
+  const empty = '<svg class="spark" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true"></svg>';
+  const segs = [];
+  let cur = [];
+  const add = (p, maxGap) => {
+    if (cur.length && p[0] - cur[cur.length - 1][0] > maxGap) { segs.push(cur); cur = []; }
+    cur.push(p);
+  };
+  for (const p of points) if (p[1] != null) add(p, gap);
+  if (live && live[1] != null && live[0] >= since && (!cur.length || live[0] > cur[cur.length - 1][0])) add(live, liveGap);
+  if (cur.length) segs.push(cur);
+  const vals = segs.flat().map((p) => p[1]);
+  if (vals.length < 2) return empty;
+  let lo = Math.min(...vals), hi = Math.max(...vals);
   if (hi - lo < 0.2) { const m = (hi + lo) / 2; lo = m - 0.1; hi = m + 0.1; }
   const x = (t) => ((t - since) / (until - since)) * 100;
   const y = (v) => 4 + (1 - (v - lo) / (hi - lo)) * 24;
-  const d = pts.map(([t, v], i) => `${i ? 'L' : 'M'}${x(t).toFixed(2)} ${y(v).toFixed(2)}`).join('');
-  const area = `${d}L${x(pts[pts.length - 1][0]).toFixed(2)} 32L${x(pts[0][0]).toFixed(2)} 32Z`;
+  const f = (n) => n.toFixed(2);
+  let line = '', area = '';
+  for (const seg of segs) {
+    const xy = smoothPoints(seg).map(([t, v]) => [x(t), y(v)]);
+    if (xy.length === 1) { line += `M${f(xy[0][0])} ${f(xy[0][1])}h0`; continue; } // a lone reading: a dot (round cap)
+    const [x0, y0, curves] = monotoneCurve(xy);
+    const d = `M${f(x0)} ${f(y0)}${curves.map((c) => `C${c.map(f).join(' ')}`).join('')}`;
+    line += d;
+    area += `${d}L${f(xy[xy.length - 1][0])} 32L${f(x0)} 32Z`;
+  }
   return `<svg class="spark" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-    <path class="area" d="${area}"/><path class="line" d="${d}"/></svg>`;
+    <path class="area" d="${area}"/><path class="line" d="${line}"/></svg>`;
 }

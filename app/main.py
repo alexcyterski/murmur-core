@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__, insights
+from .glitches import find_glitches
 from .db import DEFAULT_SETTINGS, Database
 from .hub import INTERVAL_MAX, INTERVAL_MIN, Hub
 from .weather import Weather, round_coord
@@ -90,6 +91,13 @@ class NodePatch(BaseModel):
 
 class Command(BaseModel):
     action: Literal["identify", "reboot", "read"]
+
+
+GLITCH_SCAN_MAX = 100_000  # glitches offered per scan; a node with more is cleaned up over several
+
+
+class GlitchRemoval(BaseModel):
+    ts: list[int] = Field(max_length=GLITCH_SCAN_MAX)  # the scan's timestamps the user reviewed
 
 
 class SettingsPatch(BaseModel):
@@ -184,6 +192,48 @@ async def node_command(node_id: str, cmd: Command):
     if not await hub.command(node_id, cmd.action):
         raise HTTPException(503, "MQTT broker is not connected")
     return {"ok": True}
+
+
+GLITCH_DETAIL_MAX = 100  # readings described in a scan; all of them are counted and can be removed
+
+
+def _find_glitches(node: dict) -> list[dict]:
+    # Outages as the live filter sees them: 3 report intervals (or stored-point spacings) of silence.
+    interval = max(node["interval"] or 30, node["reported_interval"] or 0, int(db.settings()["resolution"] or 0))
+    return find_glitches(db.iter_reading_rows(node["id"]), min_gap=3 * interval)
+
+
+@app.get("/api/nodes/{node_id}/glitches")
+async def scan_glitches(node_id: str):
+    """Stored readings the spike filter would drop (see glitches.py), for review before removal."""
+    node = _node_or_404(node_id)
+    found = await asyncio.to_thread(_find_glitches, node)
+    offered = found[:GLITCH_SCAN_MAX]
+    return {
+        "count": len(offered),
+        "more": len(found) > len(offered),
+        "ts": [g["ts"] for g in offered],
+        "readings": [{k: g[k] for k in ("ts", "t", "h", "p", "channels")} for g in offered[:GLITCH_DETAIL_MAX]],
+    }
+
+
+@app.post("/api/nodes/{node_id}/glitches/remove")
+async def remove_glitches(node_id: str, body: GlitchRemoval):
+    """Delete glitched readings, limited to the ones the user reviewed: the scan is rerun, so a reading
+    is removed only if it is still a glitch and its time was in the reviewed scan."""
+    node = _node_or_404(node_id)
+    wanted = set(body.ts)
+
+    def run() -> int:
+        rowids = [g["rowid"] for g in _find_glitches(node) if g["ts"] in wanted]
+        return db.delete_reading_rows(node_id, rowids)
+
+    # Not added to the node's ignored-report count: that counts live reports since the counter existed,
+    # while these may be older, so the share it shows could pass 100 %.
+    removed = await asyncio.to_thread(run)
+    if removed:
+        log.info("%s: removed %d past glitched readings", node_id, removed)
+    return {"removed": removed}
 
 
 @app.get("/api/nodes/{node_id}/history")

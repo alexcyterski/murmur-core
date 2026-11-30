@@ -17,7 +17,7 @@ const state = {
   settings: null,
   meta: {},
   wsOk: false,
-  spark: new Map(), // id -> { points, since, until, at, range }
+  spark: new Map(), // id -> { points, since, until, bucket, at, range }
   insights: null,   // last /api/insights response
   page: { name: null },
 };
@@ -433,8 +433,27 @@ function renderInsightStrip() {
   el.classList.toggle('hidden', !chips.length);
 }
 
-function cardHtml(n) {
+const SPARK_REFRESH = 120; // seconds before loadSparks refetches a card's history
+
+/** A card's sparkline: its history, broken at gaps, ending on the latest reading. */
+function sparkFor(n) {
   const sp = state.spark.get(n.id);
+  if (!sp) return '<svg class="spark" viewBox="0 0 100 32" aria-hidden="true"></svg>';
+  const span = sp.until - sp.since;
+  const ts = Math.floor(n.last.ts || 0);
+  const until = Math.max(sp.until, ts), since = until - span;
+  const gap = Math.max(sp.bucket * 3, (n.interval || 30) * 3, (S().resolution || 0) * 3, 90);
+  // buckets are stamped at their start, so the first one usually starts just before the window
+  const pts = sp.points.filter(([t]) => t + sp.bucket > since).map(([t, v]) => [t, U.t(v)]);
+  return sparkline(pts, since, until, {
+    gap,
+    live: n.last.t == null ? null : [ts, U.t(n.last.t)],
+    // the history can be a refresh old and its last bucket is stamped at its start
+    liveGap: gap + sp.bucket + SPARK_REFRESH,
+  });
+}
+
+function cardHtml(n) {
   const alerts = n.online ? alertsFor(n) : [];
   const dot = n.online ? 'on' : n.last_seen ? 'off' : '';
   const p = n.last.p;
@@ -460,7 +479,7 @@ function cardHtml(n) {
         ? `<div class="metric"><div class="k">Dew pt</div><div class="v">${num(U.t(dew))}<small>°</small></div></div>`
         : `<div class="metric"><div class="k">Signal</div><div class="v">${dbm(n.rssi)}<small>dBm</small></div></div>`}
     </div>
-    ${sp ? sparkline(sp.points.map(([t, v]) => [t, U.t(v)]), sp.since, sp.until) : '<svg class="spark" viewBox="0 0 100 32" aria-hidden="true"></svg>'}
+    ${sparkFor(n)}
     <div class="foot"><span>${esc(sensorLabel(n.sensor))}</span><span>${n.interval ? `every ${intervalLabel(n.interval)}` : ''}</span></div>
   </a>`;
 }
@@ -523,15 +542,14 @@ async function loadSparks() {
   const range = S().spark_range;
   const stale = [...state.nodes.values()].filter((n) => {
     const sp = state.spark.get(n.id);
-    return !sp || sp.range !== range || now() - sp.at > 120;
+    return !sp || sp.range !== range || now() - sp.at > SPARK_REFRESH;
   });
   await Promise.all(stale.map(async (n) => {
     try {
       const h = await api(`/api/nodes/${encodeURIComponent(n.id)}/history?range=${range}&points=60`);
-      state.spark.set(n.id, { points: h.points.map((p) => [p[0], p[1]]), since: h.since, until: h.until, at: now(), range });
+      state.spark.set(n.id, { points: h.points.map((p) => [p[0], p[1]]), since: h.since, until: h.until, bucket: h.bucket, at: now(), range });
       const el = $(`.node-card[data-id="${CSS.escape(n.id)}"] .spark`);
-      const sp = state.spark.get(n.id);
-      if (el) el.outerHTML = sparkline(sp.points.map(([t, v]) => [t, U.t(v)]), sp.since, sp.until);
+      if (el) el.outerHTML = sparkFor(n);
     } catch { /* node may have been removed */ }
   }));
 }
@@ -699,6 +717,14 @@ function nodeHtml(n) {
         <a class="btn" id="exp-btn" href="/api/nodes/${encodeURIComponent(n.id)}/export.csv?range=30d">${ICON.download}Download</a>
       </div>
     </div>
+    <div class="row">
+      <div><div class="label">Past glitches</div><div class="hint" id="gl-hint">Stored readings that jumped and came straight back</div></div>
+      <div class="btn-row">
+        <button class="btn" id="gl-scan">Scan</button>
+        <button class="btn danger hidden" id="gl-remove"></button>
+      </div>
+    </div>
+    <ul class="gl-list hidden" id="gl-list"></ul>
     <div class="row">
       <div><div class="label">Forget node</div><div class="hint">Deletes its history. It re-registers if it reports again.</div></div>
       <button class="btn danger" id="forget">Forget</button>
@@ -1007,6 +1033,31 @@ function updateNodeLive() {
   $$('#metric-seg button').forEach((b) => b.classList.toggle('on', b.dataset.metric === page.metric));
 }
 
+const GLITCH_CH = {
+  t: ['Temperature', (v) => `${num(U.t(v))}${U.tUnit()}`],
+  h: ['Humidity', (v) => `${num(v)}%`],
+  p: ['Pressure', (v) => `${num(U.p(v), U.pDigits())} ${U.pUnit()}`],
+};
+
+/** Scan result on the node page: each glitched reading next to the value it jumped from. */
+function showGlitches(scan, done) {
+  const list = $('#gl-list'), remove = $('#gl-remove');
+  $('#gl-hint').textContent = done
+    || (scan.count
+      ? `Found ${scan.count.toLocaleString()}${scan.more ? ' (more after these; scan again once removed)' : ''}. Review them, then remove.`
+      : 'None found');
+  remove.textContent = `Remove ${scan.count.toLocaleString()}`;
+  remove.classList.toggle('hidden', !scan.count);
+  list.classList.toggle('hidden', !scan.count);
+  list.innerHTML = scan.readings.map((g) => `<li><span class="faint">${esc(tipTime(g.ts))}</span> ${
+    Object.entries(g.channels).map(([k, was]) => {
+      const [label, fmt] = GLITCH_CH[k];
+      return `${label} ${esc(fmt(g[k]))} <span class="faint">(was ${esc(fmt(was))})</span>`;
+    }).join(', ')
+  }</li>`).join('') + (scan.count > scan.readings.length
+    ? `<li class="faint">and ${(scan.count - scan.readings.length).toLocaleString()} more</li>` : '');
+}
+
 function ignoredLabel(r) {
   if (!r || !r.total) return '—';
   const pct = (r.ignored / r.total) * 100;
@@ -1136,6 +1187,36 @@ function bindNode() {
 
   $('#exp-range').addEventListener('change', (e) => {
     $('#exp-btn').href = `/api/nodes/${enc}/export.csv?range=${e.target.value}`;
+  });
+
+  let glitches = null; // last scan, kept until removed
+  $('#gl-scan').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      glitches = await api(`/api/nodes/${enc}/glitches`);
+      showGlitches(glitches);
+    } catch (err) { toast(err.message, true); } finally { btn.disabled = false; }
+  });
+  $('#gl-remove').addEventListener('click', async (e) => {
+    if (!glitches?.count) return;
+    const many = glitches.count === 1 ? 'this reading' : `these ${glitches.count.toLocaleString()} readings`;
+    if (!confirm(`Delete ${many} from the history? This can't be undone.`)) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const { removed } = await api(`/api/nodes/${enc}/glitches/remove`, { method: 'POST', body: { ts: glitches.ts } });
+      toast(`Removed ${removed.toLocaleString()} glitched reading${removed === 1 ? '' : 's'}`);
+      const left = glitches.count - removed; // only if the history changed since the scan
+      glitches = null;
+      showGlitches({ count: 0, readings: [] }, left > 0
+        ? `Removed ${removed.toLocaleString()}; the history changed since the scan, so scan again`
+        : 'Removed. Charts and stats now leave them out.');
+      state.spark.delete(id); // dashboard sparkline refetches
+      loadHistory();
+      loadDaily();
+      loadInsights();
+    } catch (err) { toast(err.message, true); } finally { btn.disabled = false; }
   });
 
   $('#forget').addEventListener('click', async () => {
@@ -1398,6 +1479,8 @@ function compareSeries() {
     if (!h || !n) return;
     out.push({
       id, n, h, label: displayName(n), color: SERIES[slot],
+      // nodes' readings are smoothed; the hourly online weather is already smooth, so it is only curved
+      smooth: id !== WEATHER_ID, curve: true,
       points: h.points.map((p) => { const v = m.val(p); return [p[0], v == null ? null : m.conv(v)]; }),
     });
   });

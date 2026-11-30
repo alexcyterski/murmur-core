@@ -332,6 +332,42 @@ class Database:
             ).fetchall()
         yield from rows
 
+    def iter_reading_rows(self, node_id: str, chunk: int = 20_000):
+        """Every stored reading of a node as (rowid, ts, t, h, p), oldest first. Read in chunks so a long
+        history neither sits in memory at once nor holds the lock that live readings wait on."""
+        after = (-1, -1)
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT rowid, ts, t, h, p FROM readings WHERE node_id = ? AND (ts, rowid) > (?, ?)"
+                    " ORDER BY ts, rowid LIMIT ?",
+                    (node_id, after[0], after[1], chunk),
+                ).fetchall()
+            yield from (tuple(r) for r in rows)
+            if len(rows) < chunk:
+                return
+            after = (rows[-1]["ts"], rows[-1]["rowid"])
+
+    def delete_reading_rows(self, node_id: str, rowids: list[int]) -> int:
+        with self._lock:
+            self._conn.execute("BEGIN")
+            removed = 0
+            try:
+                for i in range(0, len(rowids), 500):
+                    part = rowids[i:i + 500]
+                    cur = self._conn.execute(
+                        f"DELETE FROM readings WHERE node_id = ? AND rowid IN ({','.join('?' * len(part))})",
+                        (node_id, *part),
+                    )
+                    removed += cur.rowcount
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+            if removed:
+                self.history_version += 1
+            return removed
+
     def purge(self, before: int) -> int:
         with self._lock:
             cur = self._conn.execute("DELETE FROM readings WHERE ts < ?", (before,))
