@@ -315,15 +315,39 @@ class ConfigProtocolTests(unittest.IsolatedAsyncioTestCase):
         upgraded.patch_node("legacy", interval=60)
         self.assertEqual(upgraded.desired_config("legacy"), {"interval": 60})
 
-    async def test_spike_is_ignored_and_previous_value_kept(self):
+    def stored(self):
+        return [(r["t"], r["h"]) for r in self.db._all("SELECT t, h FROM readings ORDER BY ts")]
+
+    async def test_spike_drops_whole_report_and_previous_values_kept(self):
         await self.hub.handle_state("test", {"t": 20.0, "h": 40}, now=1000)
         await self.hub.handle_state("test", {"t": 5.0, "h": 41}, now=1030)
         node = self.db.node("test")
-        self.assertEqual((node["last_t"], node["last_h"]), (20.0, 41.0))
-        self.assertEqual(self.db.stats("test", 0)["count"], 2)
-        self.assertEqual([r["t"] for r in self.db._all("SELECT t FROM readings ORDER BY ts")], [20.0, None])
+        self.assertEqual((node["last_t"], node["last_h"]), (20.0, 40.0))
+        self.assertEqual(self.stored(), [(20.0, 40.0)])
         await self.hub.handle_state("test", {"t": 20.5, "h": 41}, now=1060)
         self.assertEqual(self.db.node("test")["last_t"], 20.5)
+
+    async def test_glitch_under_one_channel_limit_is_dropped_with_the_other(self):
+        # From a live export: temperature glitched past its limit while humidity fell just under its own.
+        await self.info(interval=600)
+        await self.hub.handle_state("test", {"t": 20.99, "h": 41.2}, now=1795938715)
+        await self.hub.handle_state("test", {"t": -1.2, "h": 16.7}, now=1795939325)
+        await self.hub.handle_state("test", {"t": 20.99, "h": 41.4}, now=1795939932)
+        self.assertEqual(self.stored(), [(20.99, 41.2), (20.99, 41.4)])
+
+    async def test_repeated_glitch_is_not_mistaken_for_a_real_change(self):
+        # From a live export: the same glitch twice in a row was accepted, then the real value was rejected.
+        await self.info(interval=600)
+        for now, t, h in [
+            (1795972148, 20.49, 44.4),
+            (1795972758, -1.2, 19.7),
+            (1795973368, -1.31, 19.7),
+            (1795973976, 20.49, 44.3),
+            (1795974584, 20.49, 44.2),
+        ]:
+            await self.hub.handle_state("test", {"t": t, "h": h}, now=now)
+        self.assertEqual(self.stored(), [(20.49, 44.4), (20.49, 44.3), (20.49, 44.2)])
+        self.assertEqual(self.hub.view(self.db.node("test"))["reports"], {"total": 5, "ignored": 2})
 
     async def test_spike_only_report_is_not_stored(self):
         await self.hub.handle_state("test", {"t": 20.0}, now=1000)
@@ -332,12 +356,21 @@ class ConfigProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((node["last_t"], node["last_ts"], node["last_seen"]), (20.0, 1000, 1030))
         self.assertEqual(self.db.stats("test", 0)["count"], 1)
 
-    async def test_sustained_change_is_accepted_on_second_reading(self):
+    async def test_sustained_change_is_accepted_on_third_reading(self):
         await self.hub.handle_state("test", {"t": 20.0}, now=1000)
         await self.hub.handle_state("test", {"t": 5.0}, now=1030)
-        self.assertEqual(self.db.node("test")["last_t"], 20.0)
         await self.hub.handle_state("test", {"t": 5.2}, now=1060)
-        self.assertEqual(self.db.node("test")["last_t"], 5.2)
+        self.assertEqual(self.db.node("test")["last_t"], 20.0)
+        await self.hub.handle_state("test", {"t": 5.1}, now=1090)
+        self.assertEqual(self.db.node("test")["last_t"], 5.1)
+
+    async def test_reading_back_at_baseline_resets_confirmation(self):
+        await self.hub.handle_state("test", {"t": 20.0}, now=1000)
+        await self.hub.handle_state("test", {"t": 5.0}, now=1030)
+        await self.hub.handle_state("test", {"t": 5.0}, now=1060)
+        await self.hub.handle_state("test", {"t": 20.1}, now=1090)
+        await self.hub.handle_state("test", {"t": 5.0}, now=1120)
+        self.assertEqual(self.db.node("test")["last_t"], 20.1)
 
     async def test_ignored_readings_are_counted_per_node(self):
         await self.hub.handle_state("test", {"t": 20.0}, now=1000)
