@@ -402,7 +402,7 @@ function outsideStat(nodes, tOut) {
   }
   const w = weatherRef();
   if (!w) return '';
-  return `<div title="${esc(`Online weather: ${weatherFrom(w)}, updated ${clock(w.ts)}`)}"><div class="k">Weather</div><div class="v">${num(U.t(w.t))}<small>° · ${num(w.h, 0)}%</small></div></div>`;
+  return `<div title="${esc(`Online weather: ${weatherFrom(w)}, updated ${clock(w.ts)}`)}"><div class="k">Weather</div><div class="v">${num(U.t(w.t))}<small>°</small><span class="v2">${num(w.h, 0)}<small>%</small></span></div></div>`;
 }
 
 async function loadInsights() {
@@ -1290,7 +1290,12 @@ function pushLivePoint(n) {
 const RANGE_SECS = { '1h': 3600, '6h': 21600, '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400, '90d': 90 * 86400 };
 const CMETRIC = {
   t: { label: 'Temperature', val: (p) => p[1], now: (n) => n.last.t, conv: (v) => U.t(v), unit: () => U.tUnit(), digits: () => 1, stat: 't' },
-  h: { label: 'Humidity', val: (p) => p[2], now: (n) => n.last.h, conv: (v) => v, unit: () => '%', digits: () => 1, stat: 'h' },
+  // absolute humidity (water per m³ of air) compares rooms fairly at different temperatures;
+  // the readings it was worked out from are shown on hover
+  h: {
+    label: 'Abs. humidity', val: (p) => absHumidity(p[1], p[2]), now: (n) => absHumidity(n.last.t, n.last.h), conv: (v) => v,
+    unit: () => ' g/m³', digits: () => 1, stat: null, detail: true,
+  },
   d: { label: 'Dew point', val: (p) => dewPoint(p[1], p[2]), now: (n) => dewPoint(n.last.t, n.last.h), conv: (v) => U.t(v), unit: () => U.tUnit(), digits: () => 1, stat: null },
   p: { label: 'Pressure', val: (p) => p[3], now: (n) => n.last.p, conv: (v) => U.p(v), unit: () => ` ${U.pUnit()}`, digits: () => U.pDigits(), stat: 'p' },
 };
@@ -1481,7 +1486,8 @@ function compareSeries() {
       id, n, h, label: displayName(n), color: SERIES[slot],
       // nodes' readings are smoothed; the hourly online weather is already smooth, so it is only curved
       smooth: id !== WEATHER_ID, curve: true,
-      points: h.points.map((p) => { const v = m.val(p); return [p[0], v == null ? null : m.conv(v)]; }),
+      // the reading's temperature and humidity ride along for the hover tooltip
+      points: h.points.map((p) => { const v = m.val(p); return [p[0], v == null ? null : m.conv(v), p[1], p[2]]; }),
     });
   });
   return out;
@@ -1503,7 +1509,8 @@ function drawCompare() {
   emptyEl.textContent = !selected ? 'Pick one or more nodes to compare'
     : page.metric === 'p' ? 'None of the selected nodes measured pressure in this window'
       : 'No readings in this window yet';
-  page.chart.setSeries(series, { since, until, gap, unit: m.unit(), fmtValue: (v) => v.toFixed(m.digits()) });
+  const fmtDetail = m.detail ? (p) => `${num(U.t(p[2]))}${U.tUnit()} · ${num(p[3], 0)}% RH` : null;
+  page.chart.setSeries(series, { since, until, gap, unit: m.unit(), fmtValue: (v) => v.toFixed(m.digits()), fmtDetail });
   renderCompareTable(series);
 }
 

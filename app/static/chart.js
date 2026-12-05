@@ -6,6 +6,7 @@ const LABEL_MAX = 14;          // direct-label characters before truncating
 const LABEL_SERIES_MAX = 4;    // direct labels only while they stay readable
 const LABEL_MIN_WIDTH = 520;   // and only when the chart is wide enough
 const READING_DOT_SPACING = 10; // px per reading before smoothed series also show each reading as a dot
+const MARKER_TIE_MIN = 10;      // px between a min/max reading and the trend line before a dotted tie joins them
 
 function niceStep(span, count) {
   const raw = span / Math.max(1, count);
@@ -170,17 +171,20 @@ export class LineChart {
 
   /**
    * series: [{ id, label?, color? ('--css-var' or a colour), points: [[ts, v|null], ...], fill?, markers?, smooth?, curve? }]
-   * domain: { since, until, gap (seconds that breaks a line), unit?, fmtValue? }
+   * domain: { since, until, gap (seconds that breaks a line), unit?, fmtValue?, fmtDetail? }
+   * A point may carry extra data after its value; `fmtDetail(point)` turns it into a secondary
+   * line under that series' value in the hover tooltip (null for none).
    * A `smooth` series draws a smoothed copy (`points`) of its readings (`raw`); the axis, hover
    * tooltip and min/max labels always use the readings themselves. `curve` draws curves without averaging.
    */
-  setSeries(series, { since, until, gap, unit, fmtValue }) {
+  setSeries(series, { since, until, gap, unit, fmtValue, fmtDetail = null }) {
     this.since = since;
     this.until = until;
     this.gap = gap;
     this.series = series.map((s) => this.prepare({ ...s, raw: s.points.filter((p) => p[1] != null && Number.isFinite(p[1])) }));
     if (unit !== undefined) this.opts.unit = unit;
     if (fmtValue) this.opts.fmtValue = fmtValue;
+    this.opts.fmtDetail = fmtDetail;
     this.hover = null;
     this.tip?.classList.remove('show');
     if (this.empty) this.empty.classList.toggle('hidden', this.series.some((s) => s.points.length));
@@ -365,9 +369,10 @@ export class LineChart {
         ctx.lineCap = 'round';
         ctx.stroke();
       }
-      // when readings are far enough apart to tell apart, show them under the smoothed line
+      // when readings are far enough apart to tell apart, show them on the smoothed line, in neutral
+      // grey so they read as the measurements rather than as part of the trend
       if (s.smooth && s.raw.length && L.pw / s.raw.length >= READING_DOT_SPACING) {
-        ctx.fillStyle = col;
+        ctx.fillStyle = ink3;
         for (const [t, v] of s.raw) { ctx.beginPath(); ctx.arc(S.x(t), S.y(v), 2.25, 0, Math.PI * 2); ctx.fill(); }
       }
     }
@@ -386,8 +391,8 @@ export class LineChart {
       });
       if (pts[ma][1] - pts[mi][1] > S.step * 0.25) {
         const c = { accent: this.color(solo, accent), surface, ink3, mono };
-        this.marker(ctx, pts[ma], 'MAX', -1, c, L);
-        this.marker(ctx, pts[mi], 'MIN', 1, c, L);
+        this.marker(ctx, pts[ma], sm[ma][1], 'MAX', -1, c, L);
+        this.marker(ctx, pts[mi], sm[mi][1], 'MIN', 1, c, L);
       }
     }
 
@@ -437,19 +442,31 @@ export class LineChart {
     ctx.globalAlpha = 1;
   }
 
-  marker(ctx, [t, v], label, dir, c, L) {
+  /** A min/max reading: ringed dot, value label, and a faint dotted tie to the trend line drawn through it. */
+  marker(ctx, [t, v], trend, label, dir, c, L) {
     const S = this.S;
     const xx = S.x(t), yy = S.y(v);
+    let ty = yy + dir * 14;
+    if (ty < L.pad.t + 4) ty = yy + 16;
+    if (ty > L.pad.t + L.ph - 2) ty = yy - 10;
+    // only when the line sits clear of the dot, and not where the label was pushed onto that side
+    const ly = S.y(trend), dist = ly - yy;
+    if (Math.abs(dist) >= MARKER_TIE_MIN && Math.sign(ty - yy) !== Math.sign(dist)) {
+      const from = yy + Math.sign(dist) * 5.5, to = ly - Math.sign(dist) * 2;
+      ctx.save();
+      ctx.strokeStyle = withAlpha(c.ink3, 0.7);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([1.5, 2.5]);
+      ctx.beginPath(); ctx.moveTo(Math.round(xx) + 0.5, from); ctx.lineTo(Math.round(xx) + 0.5, to); ctx.stroke();
+      ctx.restore();
+    }
     ctx.beginPath(); ctx.arc(xx, yy, 3.5, 0, Math.PI * 2);
     ctx.fillStyle = c.surface; ctx.fill();
     ctx.lineWidth = 2; ctx.strokeStyle = c.accent; ctx.stroke();
     const text = `${label} ${this.opts.fmtValue(v)}`;
     ctx.font = `10px ${c.mono}`;
     const tw = ctx.measureText(text).width;
-    let tx = Math.min(Math.max(xx, L.pad.l + tw / 2 + 2), L.pad.l + L.pw - tw / 2 - 2);
-    let ty = yy + dir * 14;
-    if (ty < L.pad.t + 4) ty = yy + 16;
-    if (ty > L.pad.t + L.ph - 2) ty = yy - 10;
+    const tx = Math.min(Math.max(xx, L.pad.l + tw / 2 + 2), L.pad.l + L.pw - tw / 2 - 2);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = c.ink3;
@@ -474,14 +491,16 @@ export class LineChart {
     if (!this.tip) return;
 
     const fmt = this.opts.fmtValue;
+    const detail = (p) => { const d = this.opts.fmtDetail?.(p); return d ? `<small class="td">${esc(d)}</small>` : ''; };
     const unit = this.opts.unit ? `<small>${esc(this.opts.unit)}</small>` : '';
     const accent = cssVar(this.host, '--accent', '#3e6ae1');
     if (this.labelled) {
       const rows = [...hits].sort((a, b) => b.p[1] - a.p[1]).map(({ s, p }) =>
-        `<div class="tr"><i style="background:${this.color(s, accent)}"></i><span>${esc(s.label)}</span><b>${fmt(p[1])}${unit}</b></div>`).join('');
+        `<div class="tr"><i style="background:${this.color(s, accent)}"></i><span>${esc(s.label)}</span><b>${fmt(p[1])}${unit}</b>${detail(p)}</div>`).join('');
       this.tip.innerHTML = `<div class="tt">${this.opts.fmtTipTime(anchor)}</div>${rows}`;
     } else {
-      this.tip.innerHTML = `<div class="tv">${fmt(hits[0].p[1])}${unit}</div><div class="tt">${this.opts.fmtTipTime(anchor)}</div>`;
+      const d = this.opts.fmtDetail?.(hits[0].p);
+      this.tip.innerHTML = `<div class="tv">${fmt(hits[0].p[1])}${unit}</div>${d ? `<div class="tt">${esc(d)}</div>` : ''}<div class="tt">${this.opts.fmtTipTime(anchor)}</div>`;
     }
     const tw = this.tip.offsetWidth, th = this.tip.offsetHeight;
     const x = this.S.x(anchor);
