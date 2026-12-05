@@ -377,6 +377,7 @@ function heroHtml(nodes) {
   const hums = live.map((n) => n.last.h).filter((v) => v != null);
   const hAvg = avg(hums);
   const tOut = avg(outside.map((n) => n.last.t));
+  const hOut = avg(outside.map((n) => n.last.h).filter((v) => v != null));
   const lo = temps.length ? Math.min(...temps) : null, hi = temps.length ? Math.max(...temps) : null;
   return `
     <div>
@@ -388,7 +389,7 @@ function heroHtml(nodes) {
       <div><div class="k">Healthy</div><div class="v">${nodes.filter((n) => n.online).length}<small>/ ${nodes.length}</small></div></div>
       <div><div class="k">Humidity</div><div class="v">${num(hAvg, 0)}<small>%</small></div></div>
       <div><div class="k">Spread</div><div class="v">${lo == null ? '—' : `${num(U.t(lo))}–${num(U.t(hi))}`}<small>°</small></div></div>
-      ${outsideStat(nodes, tOut)}
+      ${outsideStat(nodes, tOut, hOut)}
     </div>`;
 }
 
@@ -396,13 +397,16 @@ function heroHtml(nodes) {
 const weatherRef = () => (S().insights && state.insights?.outdoor?.source === 'weather' ? state.insights.outdoor : null);
 const weatherFrom = (w) => `${w.provider}${w.place ? ` · ${w.place}` : ''}`;
 
-function outsideStat(nodes, tOut) {
+/** Temperature, then RH at the same size (left out when there is none); RH drops under it on a narrow screen. */
+const outsideValue = (t, h) => `<div class="v pair"><span>${num(U.t(t))}<small>°</small></span>${h == null ? '' : `<span>${num(h, 0)}<small>%</small></span>`}</div>`;
+
+function outsideStat(nodes, tOut, hOut) {
   if (nodes.some((n) => n.outdoor)) {
-    return `<div><div class="k">Outside</div><div class="v">${num(U.t(tOut))}<small>°</small></div></div>`;
+    return `<div><div class="k">Outside</div>${outsideValue(tOut, hOut)}</div>`;
   }
   const w = weatherRef();
   if (!w) return '';
-  return `<div title="${esc(`Online weather: ${weatherFrom(w)}, updated ${clock(w.ts)}`)}"><div class="k">Weather</div><div class="v">${num(U.t(w.t))}<small>°</small><span class="v2">${num(w.h, 0)}<small>%</small></span></div></div>`;
+  return `<div title="${esc(`Online weather: ${weatherFrom(w)}, updated ${clock(w.ts)}`)}"><div class="k">Weather</div>${outsideValue(w.t, w.h)}</div>`;
 }
 
 async function loadInsights() {
@@ -1293,7 +1297,7 @@ const CMETRIC = {
   // absolute humidity (water per m³ of air) compares rooms fairly at different temperatures;
   // the readings it was worked out from are shown on hover
   h: {
-    label: 'Abs. humidity', val: (p) => absHumidity(p[1], p[2]), now: (n) => absHumidity(n.last.t, n.last.h), conv: (v) => v,
+    label: 'Humidity', val: (p) => absHumidity(p[1], p[2]), now: (n) => absHumidity(n.last.t, n.last.h), conv: (v) => v,
     unit: () => ' g/m³', digits: () => 1, stat: null, detail: true,
   },
   d: { label: 'Dew point', val: (p) => dewPoint(p[1], p[2]), now: (n) => dewPoint(n.last.t, n.last.h), conv: (v) => U.t(v), unit: () => U.tUnit(), digits: () => 1, stat: null },

@@ -203,7 +203,7 @@ h1, h2, h3 { margin: 0; font-weight: 500; letter-spacing: -0.01em; }
 .summary .k { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-3); }
 .summary .v { font-size: 22px; font-weight: 300; margin-top: 4px; white-space: nowrap; }
 .summary .v small { font-size: 13px; color: var(--text-2); margin-left: 2px; }
-.summary .v .v2 { margin-left: 12px; } /* a second reading in one stat (weather: temperature, then RH) */
+.summary .v.pair { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; } /* two readings in one stat: temperature, then RH */
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
 
@@ -586,7 +586,7 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   .brand span { display: none; }
   .link-state span { display: none; }
   .view { padding-top: 20px; }
-  .summary { grid-auto-columns: 1fr; width: 100%; }
+  .summary { grid-auto-columns: auto; width: 100%; } /* columns fit their content, so a pair wraps only when it must */
   .records { grid-template-columns: repeat(2, 1fr); row-gap: 14px; }
   .records > div:nth-child(3) { border-left: 0; }
   .ctable-wrap { margin: 12px -12px 0; }
@@ -597,7 +597,7 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   .ctable a { gap: 8px; }
   .summary > div { padding: 2px 9px; } /* four stats, one with two readings, fit a 390px phone */
   .summary .v { font-size: 18px; }
-  .summary .v .v2 { margin-left: 6px; }
+  .summary .v.pair { column-gap: 6px; }
   .tile { padding: 18px; min-height: 112px; }
   .tile .v { font-size: 28px; }
   .chart-card { padding: 14px 12px 6px; }
