@@ -204,6 +204,10 @@ h1, h2, h3 { margin: 0; font-weight: 500; letter-spacing: -0.01em; }
 .summary .v { font-size: 22px; font-weight: 300; margin-top: 4px; white-space: nowrap; }
 .summary .v small { font-size: 13px; color: var(--text-2); margin-left: 2px; }
 .summary .v.pair { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; } /* two readings in one stat: temperature, then RH */
+.summary .v .rh { display: inline-flex; align-items: baseline; gap: 0.12em; font-size: 0.72em; color: var(--text-2); }
+/* Sits on the text baseline, nudged down so the drop's centre meets the digits' (the glyph has padding in its box) */
+.summary .v .rh svg { width: 1em; height: 1em; position: relative; top: 0.14em; color: var(--accent); opacity: 0.8; }
+.summary .v .rh small { font-size: 0.85em; margin-left: 1px; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
 
@@ -228,6 +232,8 @@ h1, h2, h3 { margin: 0; font-weight: 500; letter-spacing: -0.01em; }
 .metric .k { font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--text-3); }
 .metric .v { font-size: 16px; font-weight: 400; margin-top: 2px; white-space: nowrap; }
 .metric .v small { font-size: 11px; color: var(--text-3); margin-left: 2px; }
+/* A degree sign at unit size, raised so its top meets the top of the digits as in set type */
+.v small.deg { vertical-align: text-top; }
 .spark { display: block; width: calc(100% + 40px); height: 44px; margin: 14px -20px 0; }
 .spark .area { fill: url(#spark-fill); }
 .spark .line { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
@@ -586,7 +592,7 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   .brand span { display: none; }
   .link-state span { display: none; }
   .view { padding-top: 20px; }
-  .summary { grid-auto-columns: auto; width: 100%; } /* columns fit their content, so a pair wraps only when it must */
+  .summary { grid-auto-columns: auto; width: 100%; }
   .records { grid-template-columns: repeat(2, 1fr); row-gap: 14px; }
   .records > div:nth-child(3) { border-left: 0; }
   .ctable-wrap { margin: 12px -12px 0; }
@@ -595,9 +601,13 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   .ctable th:first-child, .ctable td:first-child { padding-left: 12px; }
   .ctable th:last-child, .ctable td:last-child { padding-right: 12px; }
   .ctable a { gap: 8px; }
-  .summary > div { padding: 2px 9px; } /* four stats, one with two readings, fit a 390px phone */
-  .summary .v { font-size: 18px; }
-  .summary .v.pair { column-gap: 6px; }
+  /* One row of four stats, each value on one line. Below ~414px the row scales with the screen instead of
+     wrapping or running off the edge: a 414px phone fits wide values (-3.4–24.6°, -12.8° 100%) at full size. */
+  .summary > div { padding: 2px min(9px, 1.8vw); }
+  .summary .k { font-size: min(10.5px, 2.5vw); letter-spacing: 0.1em; }
+  .summary .v { font-size: min(18px, 4.3vw); }
+  .summary .v small { font-size: min(13px, 3.1vw); }
+  .summary .v.pair { flex-wrap: nowrap; column-gap: 0.35em; }
   .tile { padding: 18px; min-height: 112px; }
   .tile .v { font-size: 28px; }
   .chart-card { padding: 14px 12px 6px; }

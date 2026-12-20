@@ -388,7 +388,7 @@ function heroHtml(nodes) {
     <div class="summary">
       <div><div class="k">Healthy</div><div class="v">${nodes.filter((n) => n.online).length}<small>/ ${nodes.length}</small></div></div>
       <div><div class="k">Humidity</div><div class="v">${num(hAvg, 0)}<small>%</small></div></div>
-      <div><div class="k">Spread</div><div class="v">${lo == null ? '—' : `${num(U.t(lo))}–${num(U.t(hi))}`}<small>°</small></div></div>
+      <div><div class="k">Spread</div><div class="v">${lo == null ? '—' : `${num(U.t(lo))}–${num(U.t(hi))}`}<small class="deg">°</small></div></div>
       ${outsideStat(nodes, tOut, hOut)}
     </div>`;
 }
@@ -397,8 +397,9 @@ function heroHtml(nodes) {
 const weatherRef = () => (S().insights && state.insights?.outdoor?.source === 'weather' ? state.insights.outdoor : null);
 const weatherFrom = (w) => `${w.provider}${w.place ? ` · ${w.place}` : ''}`;
 
-/** Temperature, then RH at the same size (left out when there is none); RH drops under it on a narrow screen. */
-const outsideValue = (t, h) => `<div class="v pair"><span>${num(U.t(t))}<small>°</small></span>${h == null ? '' : `<span>${num(h, 0)}<small>%</small></span>`}</div>`;
+/** Temperature, then RH as a smaller reading marked with a drop (left out when there is none). */
+const outsideValue = (t, h) => `<div class="v pair"><span>${num(U.t(t))}<small class="deg">°</small></span>${h == null ? ''
+  : `<span class="rh" title="Relative humidity">${ICON.drop}${num(h, 0)}<small>%</small></span>`}</div>`;
 
 function outsideStat(nodes, tOut, hOut) {
   if (nodes.some((n) => n.outdoor)) {
@@ -478,9 +479,9 @@ function cardHtml(n) {
       <div class="metric"><div class="k">Humidity</div><div class="v">${num(n.last.h, 0)}<small>%</small></div></div>
       ${p != null
         ? `<div class="metric"><div class="k">Pressure</div><div class="v">${num(U.p(p), U.pUnit() === 'hPa' ? 0 : U.pDigits())}<small>${U.pUnit()}</small></div></div>`
-        : `<div class="metric"><div class="k">Dew pt</div><div class="v">${num(U.t(dew))}<small>°</small></div></div>`}
+        : `<div class="metric"><div class="k">Dew pt</div><div class="v">${num(U.t(dew))}<small class="deg">°</small></div></div>`}
       ${p != null
-        ? `<div class="metric"><div class="k">Dew pt</div><div class="v">${num(U.t(dew))}<small>°</small></div></div>`
+        ? `<div class="metric"><div class="k">Dew pt</div><div class="v">${num(U.t(dew))}<small class="deg">°</small></div></div>`
         : `<div class="metric"><div class="k">Signal</div><div class="v">${dbm(n.rssi)}<small>dBm</small></div></div>`}
     </div>
     ${sparkFor(n)}
@@ -854,7 +855,7 @@ function renderDaily() {
   const conv = m === 't' ? U.t : (x) => x;
   const unit = m === 't' ? '°' : '%';
   const digits = m === 't' ? 1 : 0;
-  const fmt = (x) => `${num(conv(x), digits)}<small>${unit}</small>`;
+  const fmt = (x) => `${num(conv(x), digits)}<small${m === 't' ? ' class="deg"' : ''}>${unit}</small>`;
   const rows = d.days.filter((r) => r[col.avg] != null);
   const byDate = new Map(rows.map((r) => [r[0], r]));
 
