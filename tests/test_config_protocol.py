@@ -261,8 +261,67 @@ class ConfigProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(view["online"])
             self.assertFalse(view["sleeping"])
             self.assertEqual(view["last_seen"], 1000)
+        # A deliberate offline comes while awake, after "online", and still wins over fresh reports.
+        await self.hub.handle_status("test", "online")
         await self.hub.handle_status("test", "offline")
         self.assertFalse(self.hub.is_online(self.db.node("test"), self.db.settings(), now=1400))
+
+    async def test_last_will_after_sleeping_does_not_mark_node_offline(self):
+        await self.info(battery=True, interval=300)
+        await self.hub.on_message("home/murmur/test/status", b"online")
+        await self.hub.handle_state("test", {"t": 21}, now=1000)
+        await self.hub.on_message("home/murmur/test/status", b"sleeping")
+        # The DISCONNECT before deep sleep was lost, so the broker fires the will after keepalive runs out.
+        await self.hub.on_message("home/murmur/test/status", b"offline")
+        with patch("app.hub.time.time", return_value=1050):
+            view = self.hub.view(self.db.node("test"))
+            self.assertTrue(view["online"])
+            self.assertTrue(view["sleeping"])
+            # The will is what the broker retains, so a restarted core sees it too.
+            restarted = Hub(self.db, "home/murmur")
+            await restarted.on_message("home/murmur/test/status", b"offline")
+            self.assertTrue(restarted.view(self.db.node("test"))["sleeping"])
+        # A node that really died is still caught once its reports are overdue.
+        self.assertFalse(self.hub.is_online(self.db.node("test"), self.db.settings(), now=2000))
+
+    async def test_watchdog_does_not_undo_a_report_with_a_stale_snapshot(self):
+        await self.hub.on_message("home/murmur/other/info", json.dumps({"name": "Zeta", "interval": 30}).encode())
+        with patch("app.hub.time.time", return_value=1000):
+            for node_id in ("test", "other"):
+                await self.hub.handle_state(node_id, {"t": 21}, now=1000)
+        sent, reports = [], []
+        loop = asyncio.get_running_loop()
+
+        async def yield_to_loop():  # asyncio.sleep is patched below
+            fut = loop.create_future()
+            loop.call_soon(fut.set_result, None)
+            await fut
+
+        class Client:
+            async def send_text(inner, data):
+                msg = json.loads(data)
+                sent.append((msg["node"]["id"], msg["node"]["online"]))
+                if msg["node"]["id"] == "test" and not msg["node"]["online"]:
+                    # "other" reports, on the MQTT task, while the watchdog is busy broadcasting "test" going offline.
+                    reports.append(asyncio.create_task(self.hub.handle_state("other", {"t": 22}, now=2000)))
+                    for _ in range(3):
+                        await yield_to_loop()
+
+        self.hub.clients.add(Client())
+        ticks = 0
+
+        async def sleep(_):
+            nonlocal ticks
+            ticks += 1
+            if ticks > 1:
+                raise asyncio.CancelledError
+
+        with patch("app.hub.asyncio.sleep", sleep), patch("app.hub.time.time", return_value=2000):
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(self.hub.watchdog(), 2)
+            await asyncio.wait_for(asyncio.gather(*reports), 2)
+        self.assertEqual(sent, [("test", False), ("other", True)])
+        self.assertTrue(self.hub._online_cache["other"])
 
     async def test_queued_interval_change_does_not_expire_sleeping_node_early(self):
         await self.info(battery=True, interval=900)
@@ -275,6 +334,45 @@ class ConfigProtocolTests(unittest.IsolatedAsyncioTestCase):
         await self.info(battery=False, interval=30)
         await self.hub.handle_state("test", {"t": 22}, now=2000)
         self.assertFalse(self.hub.is_online(self.db.node("test"), self.db.settings(), now=2200))
+
+    async def test_overlapping_broadcasts_reach_every_client_in_order(self):
+        tasks = []
+
+        class Client:
+            def __init__(inner):
+                inner.got = []
+
+            async def send_text(inner, data):
+                n = json.loads(data)["n"]
+                inner.got.append(n)
+                if n == 1 and not tasks:
+                    # A report arrives while this broadcast is still being written to the first client (clients
+                    # are a set, so whichever that is).
+                    tasks.append(asyncio.create_task(self.hub.broadcast({"n": 2})))
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+
+        first, second = Client(), Client()
+        self.hub.clients.update((first, second))
+        await asyncio.wait_for(self.hub.broadcast({"n": 1}), 2)
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        self.assertEqual(first.got, [1, 2])
+        self.assertEqual(second.got, [1, 2])
+
+    async def test_last_will_during_takeover_or_while_awake(self):
+        await self.info(battery=True, interval=30)
+        await self.hub.handle_state("test", {"t": 21}, now=1000)
+        await self.hub.handle_status("test", "sleeping")
+        # Waking before keepalive expired: the broker drops the old session (will) and the node says online.
+        for text in ("offline", "online"):
+            await self.hub.handle_status("test", text)
+        self.assertEqual(self.db.node("test")["status"], "online")
+        # An awake node (maintenance window) that drops off uncleanly is offline.
+        await self.hub.handle_status("test", "offline")
+        self.assertFalse(self.hub.is_online(self.db.node("test"), self.db.settings(), now=1001))
+        # A will for a node core has never heard of still registers it as offline.
+        await self.hub.handle_status("fresh", "offline")
+        self.assertEqual(self.db.node("fresh")["status"], "offline")
 
     async def test_sleeping_commands_rejected_but_config_queued(self):
         self.hub.publisher = self.publish

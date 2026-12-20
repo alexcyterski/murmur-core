@@ -48,6 +48,9 @@ class Hub:
         self._last_good: dict[tuple[str, str], tuple[float, float]] = {}
         self._suspect: dict[tuple[str, str], tuple[float, int]] = {}
         self._config_lock = asyncio.Lock()
+        # Whole broadcasts never interleave, so every client gets messages in the order their views were built
+        # and a stale view can't arrive after a fresher one.
+        self._broadcast_lock = asyncio.Lock()
 
     # -- views ------------------------------------------------------------
     def offline_threshold(self, node: dict, settings: dict) -> float:
@@ -107,14 +110,15 @@ class Hub:
         if not self.clients:
             return
         data = json.dumps(message)
-        dead = []
-        for ws in list(self.clients):
-            try:
-                await ws.send_text(data)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
+        async with self._broadcast_lock:
+            dead = []
+            for ws in list(self.clients):
+                try:
+                    await ws.send_text(data)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                self.clients.discard(ws)
 
     async def broadcast_node(self, node_id: str) -> None:
         node = self.db.node(node_id)
@@ -255,7 +259,14 @@ class Hub:
             return
         status = text.lower()
         now = time.time()
-        self._ensure_node(node_id, None, now)
+        node = self._ensure_node(node_id, None, now)
+        if status == "offline" and node["status"] == "sleeping":
+            # A sleeping node only says "offline" through its last will: the DISCONNECT sent before deep sleep
+            # was lost, so the broker fires the will once keepalive runs out, shortly after the report. That
+            # is expected for a node that has gone to sleep, not a fault; freshness still catches a dead node.
+            # Deliberate "offline" messages (reboot, failed wake) come while awake, after "online".
+            log.debug("%s: ignoring last will while sleeping", node_id)
+            return
         # last_seen only moves on real data: a retained "online" from a node that
         # died uncleanly must not make it look alive after a server restart.
         self.db.update_node(node_id, status=status)
@@ -328,9 +339,15 @@ class Hub:
             await asyncio.sleep(10)
             try:
                 settings = self.db.settings()
-                now = time.time()
                 for node in self.db.nodes():
-                    online = self.is_online(node, settings, now)
+                    if self._online_cache.get(node["id"]) == self.is_online(node, settings):
+                        continue
+                    # Confirm on a fresh read: a report handled while an earlier broadcast was awaited must not be
+                    # undone by the snapshot from before it, which would flash a node that just reported offline.
+                    node = self.db.node(node["id"])
+                    if node is None:
+                        continue
+                    online = self.is_online(node, settings)
                     if self._online_cache.get(node["id"]) != online:
                         self._online_cache[node["id"]] = online
                         await self.broadcast({"type": "node", "node": self.view(node, settings)})
