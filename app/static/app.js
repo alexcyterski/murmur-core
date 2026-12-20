@@ -1301,7 +1301,6 @@ const CMETRIC = {
     label: 'Humidity', val: (p) => absHumidity(p[1], p[2]), now: (n) => absHumidity(n.last.t, n.last.h), conv: (v) => v,
     unit: () => ' g/m³', digits: () => 1, stat: null, detail: true,
   },
-  d: { label: 'Dew point', val: (p) => dewPoint(p[1], p[2]), now: (n) => dewPoint(n.last.t, n.last.h), conv: (v) => U.t(v), unit: () => U.tUnit(), digits: () => 1, stat: null },
   p: { label: 'Pressure', val: (p) => p[3], now: (n) => n.last.p, conv: (v) => U.p(v), unit: () => ` ${U.pUnit()}`, digits: () => U.pDigits(), stat: 'p' },
 };
 
